@@ -185,7 +185,7 @@ export interface Mention {
  * alternation is far faster than one fixed string per name: for 55 names in a small
  * repository, 0.2 seconds against 10.
  */
-export async function findMentions(repoDir: string, names: string[]): Promise<Map<string, Mention[]>> {
+export async function findMentions(repoDir: string, names: string[], incomplete?: () => void): Promise<Map<string, Mention[]>> {
   const found = new Map<string, Mention[]>(names.map((name) => [name, []]));
   const safe = names.filter((name) => /^[A-Za-z_]\w*$/.test(name));
   if (!safe.length) return found;
@@ -199,6 +199,7 @@ export async function findMentions(repoDir: string, names: string[]): Promise<Ma
   } catch (error) {
     // git grep exits with 1 when nothing matches. A timeout or other failure keeps what was found
     // so far; a last line cut short only shortens the text shown for that mention.
+    if ((error as { code?: number }).code !== 1) incomplete?.();
     stdout = (error as { stdout?: string }).stdout ?? "";
   }
   const words = new Map(safe.map((name) => [name, new RegExp(`(^|[^\\w])${name}([^\\w]|$)`)]));

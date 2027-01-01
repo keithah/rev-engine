@@ -72,6 +72,16 @@ export class EvidenceIndex {
     file.origins.push({ first: line, last: line, reason: `mention ${name}` });
   }
 
+  /** Full, unambiguous source lines only. A clipped mention does not suffice. */
+  hasHeadLine(path: string, line: number): boolean {
+    return this.files.get(this.key("head", path))?.lines.get(line)?.size === 1;
+  }
+
+  /** Include every source in the dependency check, even a single grep hit. */
+  paths(): string[] {
+    return [...new Set([...this.files.values()].map(({ path }) => path))];
+  }
+
   render(): string {
     const parts: string[] = [];
     const files = [...this.files.values()].sort((a, b) => compare(b.revision, a.revision) || compare(a.path, b.path));

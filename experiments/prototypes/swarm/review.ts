@@ -32,13 +32,14 @@ import { runAgent, SubmissionProblem, WRAP_UP_MS, type SecondLook } from "../../
 import { EvidenceIndex, evidenceEnabled } from "../../../src/evidence.ts";
 import type { Config } from "../../../src/config.ts";
 import { applyVerdicts, dedupe, normalizeCandidates, parseDiff, parseVerdicts, repeatsDecided, toOutput, type Candidate, type Verdict } from "../../../src/findings.ts";
+import { openIncremental } from "../../../src/incremental.ts";
 import { ModelError, type Chat } from "../../../src/llm.ts";
 import { loadPrior } from "../../../src/prior.ts";
 import { diffInPrompt, submitVerdicts, submitVerdictsWithPrior, verifierPrompt } from "../../../src/prompts.ts";
 import { loadPullRequest, loadRules, type DecidedRepeat, type ReviewContext, type ReviewOutcome } from "../../../src/review.ts";
-import { Workspace } from "../../../src/tools.ts";
+import { Workspace, readTools } from "../../../src/tools.ts";
 import { mergeRepeats, type MergeResult } from "./merge.ts";
-import { chunk, chunkContext, chunkSymbols, describeChunk, findMentions, numbered, splitDiff, units } from "./chunks.ts";
+import { chunk, chunkContext, chunkSymbols, describeChunk, findMentions, numbered, splitDiff, units, type Chunk } from "./chunks.ts";
 import { chunkPrompt, coverageInstructions, globalPrompt, reviewerPrefix, sharedSection, snippetsSection, submitCheckedReview, submitFastReview, submitSwarmReview, SWARM_SYSTEM, SWARM_VERIFIER_SYSTEM } from "./prompts.ts";
 import { checkBallot, evidenceLines, recoverable, reviewProgress, type Completion } from "./completion.ts";
 import { calledNames, findDefinitions, findingEvidence, namesInFinding, richContext } from "./context.ts";
@@ -343,8 +344,9 @@ function batches(candidates: Candidate[]): Candidate[][] {
 interface Trace {
   settings: SwarmSettings & { model: string; verifier: string };
   coverage?: { completed: number; planned: number };
+  incremental?: { reused: number; prepared: number; saved: boolean };
   chunks: Array<{ id: string; where: string; units: Array<{ path: string; hunks: Array<[number, number]> }>; symbols: string[]; mentions: Record<string, number> }>;
-  agents: Array<{ caller: string; tasks: string[]; status: "ok" | "empty" | "failed" | "skipped"; completion?: Completion; attempts: number; errors: string[]; ms: number; submitted: number; kept: number; checked: unknown[] }>;
+  agents: Array<{ caller: string; tasks: string[]; status: "ok" | "empty" | "failed" | "skipped"; completion?: Completion; reused?: true; attempts: number; errors: string[]; ms: number; submitted: number; kept: number; checked: unknown[] }>;
   /** mergedInto is the proposal the word-based merge kept instead; groupedInto is the finding the model merge kept instead. */
   proposals: Array<Candidate & { caller: string; mergedInto: string | null; groupedInto: string | null; findingId: string | null }>;
   merges: MergeResult["batches"];
@@ -452,19 +454,27 @@ async function swarm(config: Config, baseChat: Chat, log: (message: string) => v
   const decisions = prior?.entries.length ? prior : null;
   const changed = parseDiff(diff);
   const chunks = chunk(units(splitDiff(diff)), settings.chunks);
-  const mentions = await findMentions(config.repoDir, [...new Set(chunks.flatMap(chunkSymbols))]);
   const shared = sharedSection(pr, changed, rules);
   const headFile = (path: string): Promise<string | null> => workspace.headFile(path);
+  const incremental = await openIncremental(config, settings, { shared, pr, rules, prior, diff, chunks }, log);
+  if (incremental) trace.incremental = incremental.stats;
+  const search = (kind: "mentions" | "definitions", names: string[]) => {
+    const find = kind === "mentions" ? findMentions : findDefinitions;
+    return incremental
+      ? incremental.prepare(kind, names, headFile, (incomplete) => find(config.repoDir, names, incomplete))
+      : find(config.repoDir, names);
+  };
+  const mentions = await search("mentions", [...new Set(chunks.flatMap(chunkSymbols))]);
   const lines = evidenceLines(diff, headFile);
   const rich = settings.context === "rich" ? {
     headFile, baseFile: (path: string) => workspace.baseFile(path), mentions,
-    definitions: await findDefinitions(config.repoDir, [...new Set(chunks.flatMap(calledNames))]),
+    definitions: await search("definitions", [...new Set(chunks.flatMap(calledNames))]),
     allFiles: await workspace.allFiles(MAX_INDEXED_FILES),
   } : null;
 
   const chunkTasks = CHUNK_TASKS.filter((task) => settings.tasks.includes(task.name));
   const globalTasks = GLOBAL_TASKS.filter((task) => settings.tasks.includes(task.name));
-  const jobs: Array<{ caller: string; tasks: SwarmTask[]; prompt: (fast: boolean) => Promise<string>; turns: (fast: boolean) => number; evidence?: EvidenceIndex | undefined }> = [];
+  const jobs: Array<{ piece?: Chunk; caller: string; tasks: SwarmTask[]; prompt: (fast: boolean) => Promise<string>; turns: (fast: boolean) => number; evidence?: EvidenceIndex | undefined }> = [];
   for (const piece of chunks) {
     const where = describeChunk(piece);
     log(`chunk ${piece.id}: ${where}`);
@@ -482,7 +492,7 @@ async function swarm(config: Config, baseChat: Chat, log: (message: string) => v
     const groups = settings.split === "task" ? chunkTasks.map((task) => [task]) : chunkTasks.length ? [chunkTasks] : [];
     for (const tasks of groups) {
       const turns = (fast: boolean) => Math.min(config.maxTurns, fast ? fastPace(fastSeconds).chunkTurns : NORMAL_PACE.chunkTurns * tasks.length);
-      jobs.push({ caller: `${piece.id}/${tasks.length > 1 ? "all" : tasks[0]!.name}`, tasks, turns, evidence, prompt: async (fast) => chunkPrompt(shared, tasks, turns(fast), where, await context, fast ? fastSeconds : 0) });
+      jobs.push({ piece, caller: `${piece.id}/${tasks.length > 1 ? "all" : tasks[0]!.name}`, tasks, turns, evidence, prompt: async (fast) => chunkPrompt(shared, tasks, turns(fast), where, await context, fast ? fastSeconds : 0) });
     }
   }
   for (const task of globalTasks) {
@@ -515,18 +525,52 @@ async function swarm(config: Config, baseChat: Chat, log: (message: string) => v
         throw new Error("skipped: too little review time was left when its turn came");
       }
       const prompt = await job.prompt(fast) + (checked ? `\n\n${coverageInstructions(steps)}` : "");
+      // Bind reuse to the complete rendered prompt and the original task/copy.
+      // Re-run the live completion checks in isolation before accepting saved work.
+      const key = incremental && job.piece ? createHash("sha256").update(JSON.stringify([
+        model, SWARM_SYSTEM, readTools, submitCheckedReview, prompt,
+      ])).digest("hex") : "";
+      if (incremental && job.piece && trace.coverage) {
+        const saved = incremental.resume(job.piece, job.caller, key, job.evidence);
+        if (saved) {
+          const restored = reviewProgress(steps, normalize, lines);
+          try {
+            const findings = saved.findings.map((item) => ({ ...item, start_line: item.startLine, end_line: item.endLine }));
+            await restored.checkSubmission({ checked: saved.checked, findings }, false);
+            if (JSON.stringify(restored.candidates) === JSON.stringify(saved.findings)) {
+              const candidates = restored.candidates;
+              entry.reused = true;
+              entry.status = candidates.length ? "ok" : "empty";
+              entry.completion = candidates.length ? "completed_with_findings" : "completed_clean";
+              entry.submitted = entry.kept = candidates.length;
+              entry.checked = restored.checked;
+              trace.coverage.completed++;
+              incremental.stats.reused++;
+              incremental.remember(job.piece, job.caller, key, job.evidence, entry.checked, candidates);
+              log(job.caller + ": resumed checked coverage, " + candidates.length + " proposal(s) for verification");
+              return candidates;
+            }
+          } catch {
+            // A stale or invalid checklist never counts as coverage.
+          }
+        }
+      }
       for (;;) {
         entry.attempts += 1;
         const caller = entry.attempts > 1 ? `${job.caller}#${entry.attempts}` : job.caller;
         try {
           const seatWorkspace = new Workspace(config.repoDir, config.diffPath, config.base);
           context.readers.push({ caller, reads: seatWorkspace.reads });
+          let accepted = 0;
           const submission = await runAgent({
             evidence: job.evidence,
             chat, model, system: SWARM_SYSTEM, prompt, workspace: seatWorkspace,
             submit: progress ? submitCheckedReview : fast ? submitFastReview : submitSwarmReview,
             deadline, maxTurns: job.turns(fast), log, caller, ...agentBudget(deadline, agentPace),
-            ...(progress ? { checkSubmission: progress.checkSubmission } : {}),
+            ...(progress ? { checkSubmission: async (value: Record<string, unknown>, truncated: boolean) => {
+              await progress.checkSubmission(value, truncated);
+              accepted++;
+            } } : {}),
             // A fast agent is asked to hand in findings from its context first, so being cut off later loses little.
             ...(fast && settings.profile !== "economy" ? { secondLook: FAST_SECOND_LOOK } : {}),
           });
@@ -540,6 +584,15 @@ async function swarm(config: Config, baseChat: Chat, log: (message: string) => v
             trace.coverage.completed++;
           }
           log(`${job.caller}: ${candidates.length} finding(s), ${entry.checked.length} item(s) checked`);
+          // A tool read, repair, retry, hedge or shortened second look adds
+          // inputs or uncertainty outside the initial rich context.
+          if (incremental && job.piece && entry.attempts === 1 && !seatWorkspace.reads.length) {
+            const calls = trace.calls.filter((call) => call.caller === caller);
+            const expected = fast && settings.profile !== "economy" ? 4 : 1;
+            if (calls.length === expected && accepted === expected && calls.every((call) => call.ok && !call.forced)) {
+              incremental.remember(job.piece, caller, key, job.evidence, entry.checked, candidates);
+            }
+          }
           return candidates;
         } catch (error) {
           entry.errors.push(describe(error));
@@ -760,6 +813,14 @@ async function swarm(config: Config, baseChat: Chat, log: (message: string) => v
     severity: candidate.severity, kind: candidate.kind, title: candidate.title, support: support.get(candidate.id) ?? 1,
     from: trace.proposals.filter((proposal) => proposal.findingId === candidate.id).map((proposal) => proposal.id),
   }));
+  if (incremental && trace.coverage) {
+    await incremental.save({
+      coverage: trace.coverage,
+      checks: trace.agents.map(({ caller, checked }) => ({ caller, checked: createHash("sha256").update(JSON.stringify(checked)).digest("hex") })),
+      proposals: trace.proposals,
+      dispositions: trace.verification.map(({ findingId, result, kept }) => ({ findingId, result, kept })),
+    });
+  }
   // In agent mode each message starts with how severe the finding is and how many checks
   // confirmed it, so the agent reading a long list can choose what to act on first.
   const checks = new Map(trace.verification.map((entry) => [entry.findingId, entry.ballots.filter((ballot) => ballot.verdict !== null)]));

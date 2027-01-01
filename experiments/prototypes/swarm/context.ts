@@ -49,7 +49,7 @@ export function calledNames(chunk: Chunk): string[] {
  * Where each name is defined in the checkout, found with one git grep for all the names
  * as one alternation. A line counts when a definition pattern names it.
  */
-export async function findDefinitions(repoDir: string, names: string[]): Promise<Map<string, Mention[]>> {
+export async function findDefinitions(repoDir: string, names: string[], incomplete?: () => void): Promise<Map<string, Mention[]>> {
   const found = new Map<string, Mention[]>(names.map((name) => [name, []]));
   const safe = names.filter((name) => /^[A-Za-z_]\w*$/.test(name));
   if (!safe.length) return found;
@@ -61,6 +61,7 @@ export async function findDefinitions(repoDir: string, names: string[]): Promise
       { maxBuffer: 32_000_000, timeout: GREP_TIMEOUT_MS, env: { ...process.env, GIT_NO_LAZY_FETCH: "1", GIT_TERMINAL_PROMPT: "0" } },
     ));
   } catch (error) {
+    if ((error as { code?: number }).code !== 1) incomplete?.();
     stdout = (error as { stdout?: string }).stdout ?? "";
   }
   for (const row of stdout.split("\n")) {

@@ -25,7 +25,7 @@ In a profiled review, `swarm.json` keeps the existing `agents[].status` and adds
 | `truncated` | The response was cut off |
 | `invalid_submission` | Malformed submission or invalid proposed findings |
 
-A reviewer can correct an answer in its existing conversation up to twice, within its turn and time limits. An empty correction cannot clear a malformed finding. A job that times out or still lacks a valid submission can start one fresh conversation within the remaining budget. That conversation must supply its own checklist. It starts without earlier validation errors and keeps usable proposals for verification.
+A reviewer can correct an answer in its existing conversation up to twice, within its turn and time limits. A malformed finding needs a valid proposal in a later, complete submission. A correction that duplicates a saved proposal counts toward the repair and goes to verification once. A job that times out or still lacks a valid submission can start one fresh conversation within the remaining budget. That conversation must supply its own checklist. It starts without earlier validation errors and keeps usable proposals for verification.
 
 If provider retries fail before an optional second look returns a reply, the job keeps its validated result for this run only. It cannot resume from incremental state on the next run. Once the reviewer responds, even with a tool request, it must complete the new work. Every required verification vote still counts toward coverage.
 

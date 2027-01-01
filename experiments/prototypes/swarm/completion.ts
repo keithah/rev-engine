@@ -87,7 +87,6 @@ export function reviewProgress(steps: number, context: NormalizeContext, visible
       progress.submitted += findings.length;
       progress.checked = Array.isArray(value.checked) ? value.checked : [];
       let invalid = 0;
-      const previous = candidates.length;
       for (const item of findings) {
         const [candidate] = validFinding(item) ? await normalizeCandidates([item], context) : [];
         if (!candidate || candidate.file !== item.file || candidate.startLine !== item.start_line || candidate.endLine !== item.end_line) {
@@ -100,8 +99,10 @@ export function reviewProgress(steps: number, context: NormalizeContext, visible
           candidates.push({ ...candidate, id: `${context.seat}-${String(candidates.length + 1).padStart(2, "0")}` });
         }
       }
-      // An empty correction cannot silently retract malformed proposals.
-      missing = Math.max(invalid, missing - (candidates.length - previous));
+      // A correction can duplicate a saved proposal. Require a complete later
+      // submission: parallel calls in the same reply arrive as partial work.
+      const corrections = truncated ? 0 : findings.length - invalid;
+      missing = Math.max(invalid, missing - corrections);
       if (truncated) throw new SubmissionProblem("truncated", "Output cut off. Submit a complete, shorter answer.");
       if (!Array.isArray(value.findings) || missing) {
         throw new SubmissionProblem("invalid_submission", "Resubmit findings as an array. Correct malformed findings with all required fields and real file and line ranges at head.");

@@ -39,8 +39,11 @@ When interrupted, only the usage observed so far is available.
   Output speed uses elapsed service time excluding the queue, including prompt
   processing. These requests do not stream tokens. `ttftMs` requires a provider
   to return `ttft_ms` or `time_to_first_token_ms` in the response or usage.
-- `wasted` counts failed, timed-out, and cancelled attempts. A cancellation stops
-  client work, but a provider may still bill for generated tokens. Requests
+- `wasted` counts failed, timed-out, cancelled, and interrupted attempts. A Claude
+  Code investigation stopped before its result records `context_limit` when
+  the conversation reaches the size limit, `timeout` when the timer fires, or
+  `cancelled` when the caller aborts. A subsequent wrap-up has its own row.
+  A provider may still bill for generated tokens after cancellation. Requests
   cancelled before network dispatch consume no HTTP attempt.
 - `coverage` records completed and planned jobs when the review supplies both.
   A confirmed finding needs a strict majority of affirmative checks among the

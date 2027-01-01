@@ -237,9 +237,13 @@ function transcribe(events: StreamEvent[], submitName: string, messages: ChatMes
   for (const id of unanswered) messages.push({ role: "tool", tool_call_id: id, content: "The run was stopped before this call returned." });
 }
 
+type StopReason = "timeout" | "cancelled" | "context_limit";
+
 interface Run {
   /** Null when the run was stopped before it finished. */
   result: Result | null;
+  /** The first reason we stopped a run that never printed its result. */
+  stopReason?: StopReason;
   events: StreamEvent[];
   error?: Error;
   /** The signal that ended a claude this process did not stop, such as an out-of-memory kill. */
@@ -253,7 +257,7 @@ interface RunOptions {
   timeoutMs: number;
   /** A claude that has not exited this long after it was stopped is killed. */
   graceMs: number;
-  /** Called with each event as claude prints it. Returning true stops the run. */
+  /** Called with each event as claude prints it. Return true at the context limit. */
   stopAt?: (event: StreamEvent) => boolean;
 }
 
@@ -268,16 +272,17 @@ function runClaude(command: string, args: string[], prompt: string, options: Run
     /** Output that is not an event, for the error message. */
     let other = "";
     let stderr = "";
-    let stopped = false;
+    let stopReason: StopReason | undefined;
     let kill: NodeJS.Timeout | undefined;
     let drain: NodeJS.Timeout | undefined;
-    const stop = (): void => {
-      if (stopped) return;
-      stopped = true;
+    const stop = (reason: StopReason): void => {
+      if (stopReason) return;
+      stopReason = reason;
       child.kill("SIGTERM");
       kill = setTimeout(() => child.kill("SIGKILL"), options.graceMs);
     };
-    options.signal?.addEventListener("abort", stop, { once: true });
+    const cancel = () => stop("cancelled");
+    options.signal?.addEventListener("abort", cancel, { once: true });
     const read = (line: string): void => {
       if (!line.trim()) return;
       let event: unknown = null;
@@ -291,7 +296,7 @@ function runClaude(command: string, args: string[], prompt: string, options: Run
         return;
       }
       events.push(event as StreamEvent);
-      if (options.stopAt?.(event as StreamEvent)) stop();
+      if (options.stopAt?.(event as StreamEvent)) stop("context_limit");
     };
     // Decoded as one stream each, so a character split between two chunks is read whole.
     child.stdout.setEncoding("utf8");
@@ -305,9 +310,9 @@ function runClaude(command: string, args: string[], prompt: string, options: Run
     // A claude that exits early closes the pipe. Its exit is reported below.
     child.stdin.on("error", () => {});
     child.stdin.end(prompt);
-    const timer = setTimeout(stop, Math.max(options.timeoutMs, 0));
+    const timer = setTimeout(() => stop("timeout"), Math.max(options.timeoutMs, 0));
     const settle = (): void => {
-      options.signal?.removeEventListener("abort", stop);
+      options.signal?.removeEventListener("abort", cancel);
       clearTimeout(timer);
       clearTimeout(kill);
       clearTimeout(drain);
@@ -318,7 +323,7 @@ function runClaude(command: string, args: string[], prompt: string, options: Run
       unread = "";
       const result = events.findLast((event) => event.type === "result") as Result | undefined;
       if (result) return resolve({ result, events });
-      if (stopped) return resolve({ result: null, events });
+      if (stopReason) return resolve({ result: null, events, stopReason });
       const error = new Error(signal ? `claude was stopped by ${signal}` : `claude exited with code ${code}: ${failureKind(stderr || other)}`);
       resolve({ result: null, events, error, ...(signal ? { killedBy: signal } : {}) });
     };
@@ -328,7 +333,7 @@ function runClaude(command: string, args: string[], prompt: string, options: Run
     });
     // A stopped run's output only feeds the transcript, so it is not waited for long once claude has exited.
     child.on("exit", (code, signal) => {
-      if (stopped) drain = setTimeout(() => finish(code, signal), 1_000);
+      if (stopReason) drain = setTimeout(() => finish(code, signal), 1_000);
     });
     child.on("close", finish);
   });
@@ -414,7 +419,7 @@ async function trackedRun(
         provider: "claude-code", model, hedged: Boolean(request.hedged), fallback: false, queueMs: 0,
       }, {
         usage, elapsedMs: Date.now() - started, estimatedUsd: result?.total_cost_usd ?? null,
-        status: signal?.aborted ? "cancelled" : answered ? "success" : run && !result && !run.error ? "timeout" : "failed",
+        status: run?.stopReason ?? (signal?.aborted ? "cancelled" : answered ? "success" : "failed"),
       });
     }
   }

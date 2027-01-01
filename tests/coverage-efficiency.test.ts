@@ -439,6 +439,39 @@ test("empty follow-ups cannot erase an invalid proposed finding in either conver
   assert.equal(trace().agents[0].completion, "invalid_submission");
 });
 
+test("correcting a malformed duplicate completes the same review and verifies one proposal", async (t) => {
+  const { run, trace } = fixture(t);
+  const calls: string[] = [];
+  const result = await run(async (request) => {
+    calls.push(request.caller!);
+    if (request.caller!.startsWith("verifier")) return answer(request, ballot);
+    if (request.messages.length === 2) return answer(request, { checked, findings: [finding, { ...finding, end_line: 99 }] });
+    assert.match(request.messages.at(-1)!.content!, /Correct malformed findings/);
+    return answer(request, report);
+  });
+  assert.deepEqual(calls.sort(), ["global/promise", "global/promise", "verifier/b1v1", "verifier/b1v2", "verifier/b1v3"]);
+  const agent = trace().agents[0];
+  assert.equal(agent.attempts, 1);
+  assert.equal(agent.submitted, 3);
+  assert.equal(agent.kept, 1);
+  assert.equal(agent.completion, "completed_with_findings");
+  assert.equal(result.findings.length, 1);
+  assert.deepEqual(result.checks, [{ confirmed: 3, cast: 3 }]);
+  assert.deepEqual(result.coverage, { completed: 4, planned: 4 });
+});
+
+test("a parallel submission in the same turn cannot repair a malformed proposal", async (t) => {
+  const { run, trace } = fixture(t);
+  await assert.rejects(run(async (request) => {
+    if (request.caller!.startsWith("verifier")) return answer(request, ballot);
+    if (request.messages.length > 2) return answer(request, clean);
+    const reply = answer(request, { checked, findings: [{ ...finding, end_line: 99 }] });
+    reply.tool_calls!.push({ ...answer(request, report).tool_calls![0]!, id: "second" });
+    return reply;
+  }), { coverage: { completed: 0, planned: 1 } });
+  assert.equal(trace().agents[0].completion, "invalid_submission");
+});
+
 test("a fresh conversation can independently support a clean review after malformed findings", async (t) => {
   const { run, trace } = fixture(t);
   const result = await run(async (request) => {

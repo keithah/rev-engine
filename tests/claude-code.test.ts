@@ -144,15 +144,17 @@ interface Overrides {
   maxTurns?: number;
   secondLook?: SecondLook;
   effort?: string;
+  inference?: Inference;
   usage?: Usage;
   usageByCaller?: Map<string, Usage>;
 }
 
 function run(command: string, overrides: Overrides = {}, logs: string[] = []) {
-  const { usage, usageByCaller, transcript, ...rest } = overrides;
+  const { usage, usageByCaller, transcript, inference, ...rest } = overrides;
   return runAgent({
     chat: claudeCodeChat({
       effort: "high", command, ...(usage ? { usage } : {}), ...(usageByCaller ? { usageByCaller } : {}),
+      ...(inference ? { inference } : {}),
       ...(transcript ? { transcript: (caller: string, model: string, messages: ChatMessage[]) => void transcript.push({ caller, model, messages }) } : {}),
     }),
     model: "anthropic/claude-opus-5.5", system: "system", prompt: "prompt", workspace, submit: submitReview,
@@ -576,13 +578,30 @@ test("an investigation that grows past the conversation size limit is stopped an
 test("an investigation that runs into the wrap-up time is stopped and asked for its answer", async () => {
   const claude = fake([{ hang: true }, done([{ file: "a.ts" }], 2)]);
   const logs: string[] = [];
-  assert.deepEqual(await run(claude.command, { deadline: Date.now() + 6_000, wrapUpMs: 5_000 }, logs), { findings: [{ file: "a.ts" }] });
+  const inference = new Inference();
+  assert.deepEqual(await run(claude.command, { deadline: Date.now() + 6_000, wrapUpMs: 5_000, inference }, logs), { findings: [{ file: "a.ts" }] });
+  assert.deepEqual(inference.attempts.map((row) => row.status), ["timeout", "success"]);
 
   const [first, second, ...more] = claude.calls();
   assert.equal(more.length, 0);
   assert.equal(flag(second!, "--resume"), flag(first!, "--session-id"));
   assert.match(second!.stdin, /^Stop investigating/);
   assert.ok(logs.some((line) => line.includes("stopped to keep time for the answer")));
+});
+
+test("cancelling a running direct call records a cancellation", async (t) => {
+  const claude = fake([{ hang: true }]);
+  const inference = new Inference();
+  const chat = claudeCodeChat({ effort: null, command: claude.command, inference });
+  const controller = new AbortController();
+  const reply = chat({ model: "opus", messages: [], tools: [submitReview], timeoutMs: 30_000, signal: controller.signal });
+  try {
+    await t.waitFor(() => assert.equal(claude.calls().length, 1));
+  } finally {
+    controller.abort();
+    await assert.rejects(reply, { name: "AbortError" });
+  }
+  assert.deepEqual(inference.attempts.map((row) => row.status), ["cancelled"]);
 });
 
 test("a claude that ignores the stop signal is killed", { timeout: 30_000 }, async () => {
@@ -634,7 +653,13 @@ test("interrupted usage counts each message once and leaves cost unknown", { tim
   const claude = fake([{ hang: true, events: [partial, partial] }, done([], 2)]);
   const usage = emptyUsage();
   const usageByCaller = new Map<string, Usage>();
-  await run(claude.command, { usage, usageByCaller });
+  const inference = new Inference();
+  await run(claude.command, { usage, usageByCaller, inference });
+  const { attempts, summary } = inference.report({ succeeded: true, coverage: null, confirmedFindings: 0 });
+  assert.deepEqual(attempts.map((row) => row.status), ["context_limit", "success"]);
+  assert.equal(attempts[0]!.outputTokens, 30);
+  assert.equal(summary.wasted, 1);
+  assert.equal(summary.cancelled, 0);
   assert.deepEqual(usage, { calls: 3, promptTokens: 520, completionTokens: 80, cachedTokens: 320, costUsd: null });
   assert.deepEqual(usageByCaller.get("s1"), usage);
   assert.deepEqual(claude.calls().map((call) => flag(call, "--max-turns")), ["7", "3"]);

@@ -104,7 +104,7 @@ interface Request {
   queueMs: number;
 }
 interface Attempt extends Request, Usage {
-  status: "success" | "failed" | "timeout" | "cancelled";
+  status: "success" | "failed" | "timeout" | "cancelled" | "context_limit";
   httpStatus: Amount;
   latencyMs: number;
   requestLatencyMs: number;

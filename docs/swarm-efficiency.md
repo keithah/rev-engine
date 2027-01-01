@@ -12,7 +12,7 @@ The profiles keep the selected models, tasks, copies, whole-change passes, conte
 
 ## Completion and recovery
 
-Each submission supplies `findings` and `checked`. Each numbered step needs one distinct observation in task order, at most 300 characters, with a real path and line at head. For instance, `src/pool.ts:35 acquire rejects negative limits before allocation` describes both the evidence and the result. A deleted line can use its line number in the patch, such as `diff:42 removed the only legacy flag`. Reviewers list open questions or missing evidence in `unresolved`. These checks establish the structure and location of evidence. They cannot prove the model reasoned correctly.
+Each submission supplies `findings` and `checked`. Each numbered step needs one distinct observation in task order, at most 300 characters, with a real path and line at head. For instance, `src/pool.ts:35 acquire rejects negative limits before allocation` describes both the evidence and the result. A deleted line can use its line number in the patch, such as `diff:42 removed the only legacy flag`. Checked reviewers read missing evidence before submitting. Compact ranges and comma-separated lists of up to 20 lines are accepted when every cited line was visible. Correction messages identify the affected steps. Reviewers list concrete work blocking a step in `unresolved`. They record any remaining uncertainty after completing a check in the observation itself. These checks establish the structure and location of evidence. They cannot prove the model reasoned correctly.
 
 In a profiled review, `swarm.json` keeps the existing `agents[].status` and adds `agents[].completion`.
 

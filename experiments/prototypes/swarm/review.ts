@@ -120,6 +120,12 @@ export const FAST_SECOND_LOOK: SecondLook = {
   }),
 };
 
+const CHECKED_SECOND_LOOK: SecondLook = {
+  ...FAST_SECOND_LOOK,
+  message: (round) => round > 3 ? null
+    : "Recheck your conclusions for missed problems. Batch any needed reads now. Submit only new findings (or findings: []) with the full checked list in order. Return unresolved: [] if all steps are complete.",
+};
+
 export interface SwarmSettings {
   profile: "balanced" | "economy" | "maximum-quality" | null;
   hedge: boolean;
@@ -494,12 +500,12 @@ async function swarm(config: Config, baseChat: Chat, log: (message: string) => v
     const groups = settings.split === "task" ? chunkTasks.map((task) => [task]) : chunkTasks.length ? [chunkTasks] : [];
     for (const tasks of groups) {
       const turns = (fast: boolean) => Math.min(config.maxTurns, fast ? fastPace(fastSeconds).chunkTurns : NORMAL_PACE.chunkTurns * tasks.length);
-      jobs.push({ piece, caller: `${piece.id}/${tasks.length > 1 ? "all" : tasks[0]!.name}`, tasks, turns, evidence, prompt: async (fast) => chunkPrompt(shared, tasks, turns(fast), where, await context, fast ? fastSeconds : 0) });
+      jobs.push({ piece, caller: `${piece.id}/${tasks.length > 1 ? "all" : tasks[0]!.name}`, tasks, turns, evidence, prompt: async (fast) => chunkPrompt(shared, tasks, turns(fast), where, await context, fast && !checked ? fastSeconds : 0) });
     }
   }
   for (const task of globalTasks) {
     const turns = (fast: boolean) => Math.min(config.maxTurns, fast ? fastPace(fastSeconds).globalTurns : NORMAL_PACE.globalTurns);
-    jobs.push({ caller: `global/${task.name}`, tasks: [task], turns, prompt: async (fast) => globalPrompt(shared, task, turns(fast), diff, fast ? fastSeconds : 0) });
+    jobs.push({ caller: `global/${task.name}`, tasks: [task], turns, prompt: async (fast) => globalPrompt(shared, task, turns(fast), diff, fast && !checked ? fastSeconds : 0) });
   }
   // Copies get the same prompt and run independently; the merge folds what they agree on.
   const originals = [...jobs];
@@ -527,7 +533,7 @@ async function swarm(config: Config, baseChat: Chat, log: (message: string) => v
         if (checked) entry.completion = "incomplete";
         throw new Error("skipped: too little review time was left when its turn came");
       }
-      const prompt = await job.prompt(fast) + (checked ? `\n\n${coverageInstructions(steps)}` : "");
+      const prompt = await job.prompt(fast) + (checked ? `\n\n${coverageInstructions(steps, fast)}` : "");
       // Bind reuse to the complete rendered prompt and the original task/copy.
       // Re-run the live completion checks in isolation before accepting saved work.
       const key = incremental && job.piece ? createHash("sha256").update(JSON.stringify([
@@ -576,7 +582,7 @@ async function swarm(config: Config, baseChat: Chat, log: (message: string) => v
               accepted++;
             } } : {}),
             // A fast agent is asked to hand in findings from its context first, so being cut off later loses little.
-            ...(fast && settings.profile !== "economy" ? { secondLook: FAST_SECOND_LOOK } : {}),
+            ...(fast && settings.profile !== "economy" ? { secondLook: checked ? CHECKED_SECOND_LOOK : FAST_SECOND_LOOK } : {}),
           });
           const candidates = progress?.candidates ?? await normalizeCandidates(submission.findings, normalize);
           entry.status = candidates.length ? "ok" : "empty";
@@ -691,7 +697,9 @@ async function swarm(config: Config, baseChat: Chat, log: (message: string) => v
       ? await findMentions(config.repoDir, [...new Set(survivors.flatMap((candidate) => namesInFinding(`${candidate.title} ${candidate.detail}`)))])
       : null;
     const prompts = await Promise.all(groups.map(async (group) => {
-      const base = verifierPrompt(pr, changed, diff, group, decisions);
+      const base = verifierPrompt(pr, changed, diff, group, decisions) + (checked
+        ? `\n\nReturn one verdict with a short reason for each id: ${group.map(({ id }) => id).join(", ")}. Use uncertain when evidence is insufficient. Never skip an id.`
+        : "");
       if (pace.verifyTurns > 1) return base;
       const index = evidenceEnabled() ? new EvidenceIndex(config) : undefined;
       const snippets = await Promise.all(group.map(async (candidate) => {

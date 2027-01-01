@@ -67,6 +67,32 @@ function validFinding(value: unknown): boolean {
     && typeof item.confidence === "number" && item.confidence >= 0 && item.confidence <= 1;
 }
 
+// Accept compact ranges and lists only when every cited line was visible.
+// Bound the expansion before doing any reads, even for malformed model output.
+async function checkEntry(entry: unknown, visible: Visible, reads: ReadRecord[], observations: Set<string>) {
+  if (!text(entry) || entry.length > 300) return "use a string of at most 300 characters";
+  const match = /^(.+?):([1-9]\d*(?:[-,][1-9]\d*)*)\s+(.+)$/.exec(entry.trim());
+  if (!match) return 'start with "path:line observation"';
+  const [, path, citation, detail] = match;
+  const lines: number[] = [];
+  for (const part of citation!.split(",")) {
+    const [first, last = first] = part.split("-").map(Number);
+    if (!first || !last || !Number.isSafeInteger(last) || first > last || last - first + lines.length >= 20) {
+      return "cite a single precise line";
+    }
+    for (let line = first; line <= last; line++) lines.push(line);
+  }
+  for (const line of lines) {
+    if (!await visible(path!, line, reads)) return `line ${line} not shown; read it or correct the citation`;
+  }
+  const observation = detail!.trim().toLowerCase().replace(/\s+/g, " ");
+  if (!/\p{L}.* \S/u.test(observation) || /^(?:no issues?|looks good|all ok|not applicable|step \d+)[.!]?$/.test(observation)) {
+    return "describe what the code shows";
+  }
+  if (observations.has(observation)) return "give a distinct observation";
+  observations.add(observation);
+}
+
 /** Retain usable findings even if that round left steps open or its answer was cut off.
  * Only a complete, validated checklist closes the job. Never accept a repaired path
  * or clamped line as proof that a malformed finding was checked. */
@@ -110,20 +136,18 @@ export function reviewProgress(steps: number, context: NormalizeContext, visible
       if (value.unresolved !== undefined && (!Array.isArray(value.unresolved) || !value.unresolved.every(text))) {
         throw new SubmissionProblem("invalid_submission", "List unresolved questions in an array of nonempty strings.");
       }
+      const issues: string[] = [];
       if (Array.isArray(value.unresolved) && value.unresolved.length) {
-        throw new SubmissionProblem("incomplete", "Findings saved. Read the missing code, resolve the open questions, then submit new findings and the full updated checklist.");
+        issues.push("Investigate open questions blocking assigned steps. Record remaining uncertainty after investigation in checked. Use unresolved: [] only when finished.");
       }
+      if (progress.checked.length !== steps) issues.push(`Received ${progress.checked.length} entries.`);
       const observations = new Set<string>();
-      for (const entry of progress.checked) {
-        if (!text(entry) || entry.length > 300) break;
-        const match = /^(.+?):([1-9]\d*)\s+(.+)$/.exec(entry.trim());
-        if (!match || !await visible(match[1]!, Number(match[2]), reads)) break;
-        const observation = match[3]!.trim().toLowerCase().replace(/\s+/g, " ");
-        if (!/\p{L}.* \S/u.test(observation) || /^(?:no issues?|looks good|all ok|not applicable|step \d+)[.!]?$/.test(observation)) break;
-        observations.add(observation);
+      for (const [index, entry] of progress.checked.slice(0, steps).entries()) {
+        const issue = await checkEntry(entry, visible, reads, observations);
+        if (issue) issues.push(`Step ${index + 1}: ${issue}.`);
       }
-      if (observations.size !== steps || progress.checked.length !== steps) {
-        throw new SubmissionProblem("incomplete", `Findings saved. Investigate unexamined steps. Submit only new findings and exactly ${steps} distinct checked entries in order, each "path:line concrete observation". Cite only head lines or diff:LINE shown in your context or read with read_file, search or read_diff. Read missing evidence before resubmitting.`);
+      if (issues.length) {
+        throw new SubmissionProblem("incomplete", `Findings saved. ${issues.join(" ")} Read missing evidence with read_file, search or read_diff. Submit only new findings and exactly ${steps} checked entries in order, each "path:line concrete observation".`);
       }
     },
   };

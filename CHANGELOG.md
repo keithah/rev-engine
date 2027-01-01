@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fixed conflicting fast review instructions for checked profiles. Reviewers
+  can read before submitting and receive corrections for specific steps.
+  Short citation ranges and lists require evidence for every line.
+
 - Moved shared rules, change details and source ahead of reviewer tasks in
   swarm prompts. Each reviewer still reasons independently.
 - Added opt-in [swarm profiles](docs/swarm-efficiency.md) with

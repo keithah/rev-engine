@@ -63,13 +63,16 @@ export const submitCheckedReview: ToolDefinition = (() => {
   };
   properties.unresolved = {
     type: "array", items: { type: "string" },
-    description: "Questions, missing evidence or steps still to investigate. Omit or leave empty only when finished.",
+    description: "Only concrete work still blocking an assigned step. Return [] when complete. An entry requests further investigation.",
   };
   return submit;
 })();
 
-export function coverageInstructions(steps: number): string {
-  return `With every submission provide exactly ${steps} checked entries, one per numbered step across your tasks in order. Start each with a real checkout-relative path and positive line at head, then a space and a distinct, concrete observation of what you checked. You may use diff:LINE with a line number from read_diff for deleted code. Even if a step does not apply, cite the code that shows why. Keep each entry within 300 characters. List missing context, uncertain conclusions and unfinished steps in unresolved so you can investigate them before finishing. Send one submit_review call alone.`;
+export function coverageInstructions(steps: number, fast = false): string {
+  return `Complete all assigned steps before submitting. Batch any necessary reads now. Do not count on another turn after submission.
+With every submission provide exactly ${steps} checked entries, one per numbered step across tasks in order. Use "path:line concrete observation" with a single checkout-relative head line you saw, or diff:LINE from read_diff for deleted code. Keep each entry distinct and under 300 characters. For an inapplicable step cite what shows why.
+Use unresolved only for specific work still blocking a required step. Never claim an unfinished check is complete. After a check, describe limits of the evidence in checked and omit speculative findings. Return unresolved: [] when done, even if external behavior remains uncertain. Never put placeholders in unresolved.
+Send one submit_review call alone.${fast ? ` Report at most ${FAST_FINDINGS} findings per submission, strongest first, with concise details.` : ""}`;
 }
 
 /** Added to each agent's task when the review must finish in about a minute. */

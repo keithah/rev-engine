@@ -216,7 +216,11 @@ for (const profile of ["balanced", "maximum-quality"]) {
     await run(async (request) => {
       calls++;
       assert.ok((request.tools.at(-1)!.function.parameters.required as string[]).includes("checked"));
-      assert.match(request.messages[1]!.content!, /exactly 4 checked entries/);
+      const prompt = request.messages[1]!.content!;
+      assert.match(prompt, /exactly 4 checked entries/);
+      assert.doesNotMatch(prompt, /Answer first|Do not read files before/);
+      assert.match(prompt, /Batch any necessary reads now/);
+      if (calls > 1) assert.match(request.messages.at(-1)!.content!, /full checked list/);
       return answer(request, clean);
     });
     assert.equal(calls, 4);
@@ -263,6 +267,42 @@ test("a provider failure after new investigation or an incomplete second look ca
     assert.equal(calls, 3);
     assert.equal(trace().agents[0].completion, "failed");
   }
+});
+
+test("checked reviews accept visible ranges and lists only after every line is shown", async (t) => {
+  const { run, trace } = fixture(t);
+  let rounds = 0;
+  await run(async (request) => {
+    const entries = ["diff:5-6 the exported limit increased", "diff:5,6 both versions export a number", ...checked.slice(2)];
+    if (++rounds === 1) {
+      return answer(request, { checked: ["diff:5-7 hidden end line", "diff:5,7 hidden list item",
+        "diff:1-9999999999999999999999 excessive range", "diff:6-5 reversed range"], findings: [], unresolved: ["Need evidence"] });
+    }
+    const feedback = request.messages.at(-1)!.content!;
+    assert.match(feedback, /open questions/);
+    assert.match(feedback, /Step 1: line 7 not shown/);
+    assert.match(feedback, /Step 2: line 7 not shown/);
+    assert.match(feedback, /Step 3: cite a single/);
+    assert.match(feedback, /Step 4: cite a single/);
+    return answer(request, { checked: entries, findings: [], unresolved: [] });
+  });
+  assert.equal(rounds, 2);
+  assert.equal(trace().agents[0].attempts, 1);
+});
+
+test("repairs identify checklist problems without echoing untrusted entries", async (t) => {
+  const { run } = fixture(t);
+  let rounds = 0;
+  await run(async (request) => {
+    if (++rounds === 1) return answer(request, { findings: [], checked: [checked[0], checked[0], "untrusted text"] });
+    const feedback = request.messages.at(-1)!.content!;
+    assert.match(feedback, /Received 3 entries/);
+    assert.match(feedback, /Step 2: give a distinct observation/);
+    assert.match(feedback, /Step 3: start with/);
+    assert.doesNotMatch(feedback, /untrusted text/);
+    return answer(request, clean);
+  });
+  assert.equal(rounds, 2);
 });
 
 test("open questions preserve prior findings and trigger a read in the original conversation before three independent votes", async (t) => {

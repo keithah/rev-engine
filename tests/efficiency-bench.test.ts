@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -28,15 +28,20 @@ test("unprofiled isolates the shared prompt while preserving clean retries on bo
   assert.ok(candidate.reusableShare > 0.7 && candidate.reusableShare > original.reusableShare);
 });
 
-test("replay gives each chunk its own evidence and reads large diffs for global reviewers", (t) => {
-  if (spawnSync("git", ["cat-file", "-e", UPSTREAM], { cwd, env }).status !== 0) {
-    return t.skip("The offline comparison needs the pinned upstream history");
-  }
+function replayRepo(t: TestContext) {
   const repo = mkdtempSync(join(tmpdir(), "efficiency-replay-"));
   t.after(() => rmSync(repo, { recursive: true, force: true }));
   const git = (...args: string[]) => execFileSync("git", ["-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.test", ...args]);
   git("init", "-q");
   git("commit", "--allow-empty", "-qm", "base");
+  return { repo, git };
+}
+
+test("replay gives each chunk its own evidence and reads large diffs for global reviewers", (t) => {
+  if (spawnSync("git", ["cat-file", "-e", UPSTREAM], { cwd, env }).status !== 0) {
+    return t.skip("The offline comparison needs the pinned upstream history");
+  }
+  const { repo, git } = replayRepo(t);
   for (const file of ["left.txt", "right.txt"]) writeFileSync(join(repo, file), ("x".repeat(350) + "\n").repeat(125));
   git("add", ".");
   git("commit", "-qm", "two large files");
@@ -49,6 +54,36 @@ test("replay gives each chunk its own evidence and reads large diffs for global 
   assert.equal(candidate.retries, 0);
   assert.equal(candidate.independentVotes, 3);
   assert.equal(candidate.calls, candidate.completed + globals + candidate.independentVotes);
+});
+
+test("replay cites the diff for unreadable or empty heads and injects findings only on real lines", (t) => {
+  if (spawnSync("git", ["cat-file", "-e", UPSTREAM], { cwd, env }).status !== 0) {
+    return t.skip("The offline comparison needs the pinned upstream history");
+  }
+  const { repo, git } = replayRepo(t);
+  symlinkSync("missing", join(repo, "link.ts"));
+  git("add", ".");
+  git("commit", "-qm", "dangling link only");
+  writeFileSync(join(repo, "empty"), "");
+  symlinkSync("empty", join(repo, "first.ts"));
+  writeFileSync(join(repo, "normal.txt"), ("x".repeat(350) + "\n").repeat(250));
+  git("add", ".");
+  git("commit", "-qm", "link to empty file before a large readable change");
+  const replay = (scenario: string) => JSON.parse(execFileSync(process.execPath, [
+    "scripts/benchmark-efficiency.ts", "--repo", repo, "--count", "2", "--scenario", scenario,
+  ], { cwd, env, encoding: "utf8" }));
+  const clean = replay("clean");
+  assert.equal(clean.changes, 2);
+  const globals = clean.cases[0].candidate.groups.find((group: { group: string }) => group.group === "global").reviewers;
+  assert.equal(clean.candidate.calls, clean.candidate.completed + globals);
+  const finding = replay("finding");
+  assert.equal(finding.changes, 1);
+  assert.equal(finding.cases[0].head, clean.cases[0].head);
+  assert.equal(finding.candidate.independentVotes, 3);
+  for (const run of [clean, finding]) {
+    assert.equal(run.candidate.scheduled, run.candidate.completed);
+    assert.equal(run.candidate.retries, 0);
+  }
 });
 
 test("the common prefix counts UTF-8 bytes per group and charges the first cold reviewer", () => {

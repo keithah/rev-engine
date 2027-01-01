@@ -6,9 +6,11 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
+import { countLines } from "../src/findings.ts";
 import type { Chat } from "../src/llm.ts";
 import { diffInPrompt } from "../src/prompts.ts";
-import { chunk, splitDiff, units, type HunkPositions } from "../experiments/prototypes/swarm/chunks.ts";
+import { Workspace } from "../src/tools.ts";
+import { chunk, splitDiff, units, type FileDiff, type HunkPositions } from "../experiments/prototypes/swarm/chunks.ts";
 import { swarmSettings } from "../experiments/prototypes/swarm/review.ts";
 
 export const UPSTREAM = "d0302b8df450ae90aaa2ade50bb7d1debeaf893c";
@@ -185,6 +187,18 @@ function aggregate(rows: Awaited<ReturnType<typeof replay>>[]) {
   };
 }
 
+// A hunk may describe a symlink whose target has no readable line at head.
+// Keep the raw line too, so a global reviewer can fetch exactly what it cites.
+async function citation(workspace: Workspace, positions: HunkPositions, { path, hunks }: FileDiff) {
+  const hunk = hunks[0]!;
+  const position = positions.get(hunk)!;
+  const line = hunk.start;
+  const diffLine = position.head[0] ?? position.first + 1;
+  const readable = position.head.length > 0 && line > 0 && line <= countLines(await workspace.headFile(path) ?? "");
+  const location = readable && path !== "diff" ? `${path}:${line}` : `diff:${diffLine}`;
+  return { file: path, line, diffLine, readable, location };
+}
+
 async function benchmark(source: string | undefined, reference: string | undefined, count: number, prsOnly: boolean, profile: string, scenario: string) {
   if (!Number.isInteger(count) || count < 1 || count > 50) throw new Error("--count must be 1 to 50");
   if (!["unprofiled", "balanced", "economy", "maximum-quality"].includes(profile)) throw new Error("Unknown profile");
@@ -216,23 +230,28 @@ async function benchmark(source: string | undefined, reference: string | undefin
       const diff = git(repo, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=3", change.base, change.head, "--");
       const positions: HunkPositions = new Map();
       const files = splitDiff(diff, positions);
-      const first = files.find((file) => positions.get(file.hunks[0]!)!.head.length);
+      const workspace = new Workspace(repo, join(directory, "diff.patch"), change.base);
+      let first: Awaited<ReturnType<typeof citation>> | undefined;
+      for (const file of files) {
+        if (!positions.get(file.hunks[0]!)!.head.length) continue;
+        const candidate = await citation(workspace, positions, file);
+        if (scenario === "finding" && !candidate.readable) continue;
+        first = candidate;
+        break;
+      }
       if (!first) continue;
       // Both engines get the same checklist, citing a line visible to that group.
-      const hunk = first.hunks[0]!;
-      const locations = new Map([["global", `${first.path}:${hunk.start}`]]);
+      const locations = new Map([["global", first.location]]);
       for (const piece of chunk(units(files), swarmSettings({}).chunks)) {
-        const unit = piece.units[0]!;
-        const start = unit.hunks[0]!;
-        const position = positions.get(start)!;
-        locations.set(piece.id, position.head.length ? `${unit.path}:${start.start}` : `diff:${position.first + 1}`);
+        const entry = await citation(workspace, positions, piece.units[0]!);
+        locations.set(piece.id, entry.location);
       }
-      const readDiff = diffInPrompt(diff) ? null : positions.get(hunk)!.head[0]!;
+      const readDiff = diffInPrompt(diff) ? null : first.diffLine;
       writeFileSync(join(directory, "diff.patch"), diff);
       writeFileSync(join(directory, "pr.json"), JSON.stringify({ title: change.title }));
       const input = {
         repo, directory, change, number: cases.length + 1, nwo: source ? "local/repo" : "laude-institute/rev-engine",
-        file: first.path, line: hunk.start, finding: scenario === "finding", locations, readDiff,
+        file: first.file, line: first.line, finding: scenario === "finding", locations, readDiff,
       };
       const original = await replay(before, input, "legacy");
       const candidate = await replay(after, input, profile);

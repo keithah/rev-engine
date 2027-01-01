@@ -295,8 +295,11 @@ against a local fixture returning complete, clean checklists.
 
 ### Replay with reviewer-specific citations
 
-The current harness cites each chunk's own hunk on both engines. Global
-reviewers call `read_diff` when the full diff is too large for their prompt.
+The current harness cites each chunk's own hunk on both engines. When the
+checkout has no readable line there, the checklist cites the raw diff line.
+Global reviewers call `read_diff` when the full diff is too large for their
+prompt. The `finding` scenario skips changes without a readable head line
+for the synthetic issue.
 Compared with the pinned runs above, these reads add calls on two engine
 changes and one Express PR. Different citation lengths affect output bytes
 and the size of later turns. Initial prefix shares, completed jobs, reviewer

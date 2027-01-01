@@ -76,6 +76,12 @@ export function reviewProgress(steps: number, context: NormalizeContext, visible
   let missing = 0;
   const progress = {
     candidates, submitted: 0, checked: [] as unknown[],
+    // Corrections in one conversation must account for its malformed findings.
+    // A fresh review keeps the job's proposals, deduplication and totals.
+    beginAttempt() {
+      missing = 0;
+      progress.checked = [];
+    },
     async checkSubmission(value: Record<string, unknown>, truncated: boolean, reads: ReadRecord[] = []) {
       const findings = Array.isArray(value.findings) ? value.findings : [];
       progress.submitted += findings.length;

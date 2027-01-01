@@ -225,6 +225,46 @@ for (const profile of ["balanced", "maximum-quality"]) {
   });
 }
 
+test("an unavailable optional second look preserves checked coverage and required votes", async (t) => {
+  const { run, trace } = fixture(t, { RB_CONFIG_PROFILE: "balanced" });
+  for (const status of [408, 429, 500]) {
+    const result = await run(async (request) => {
+      if (request.caller!.startsWith("verifier")) return answer(request, ballot);
+      if (request.messages.length === 2) return answer(request, status === 500 ? report : clean);
+      throw new ModelError(status, "unavailable");
+    });
+    const agent = trace().agents[0];
+    assert.equal(agent.attempts, 1);
+    assert.deepEqual(agent.checked, checked);
+    assert.equal(agent.completion, status === 500 ? "completed_with_findings" : "completed_clean");
+    const planned = status === 500 ? 4 : 1;
+    assert.deepEqual(result.coverage, { completed: planned, planned });
+    if (status === 500) assert.deepEqual(result.checks, [{ confirmed: 3, cast: 3 }]);
+  }
+});
+
+test("a provider failure after new investigation or an incomplete second look cannot restore earlier coverage", async (t) => {
+  const { run, trace } = fixture(t, { RB_CONFIG_PROFILE: "balanced" });
+  for (const reply of [
+    () => read("read_file", { path: "pool.ts", start_line: 1, line_count: 1 }),
+    (request: ChatRequest) => answer(request, '{"findings":'),
+    (request: ChatRequest) => answer(request, `{"findings":[${JSON.stringify(finding)},{"file":`),
+    (request: ChatRequest) => ({ ...answer(request, clean), truncated: true }),
+    (request: ChatRequest) => answer(request, { ...clean, findings: [null] }),
+    (request: ChatRequest) => answer(request, { ...clean, checked: checked.slice(1) }),
+    (request: ChatRequest) => answer(request, { ...clean, unresolved: ["Need the caller"] }),
+  ]) {
+    let calls = 0;
+    await assert.rejects(run(async (request) => {
+      if (++calls === 1) return answer(request, clean);
+      if (calls === 2) return reply(request);
+      throw new ModelError(500, "unavailable");
+    }), { coverage: { completed: 0, planned: 1 } });
+    assert.equal(calls, 3);
+    assert.equal(trace().agents[0].completion, "failed");
+  }
+});
+
 test("open questions preserve prior findings and trigger a read in the original conversation before three independent votes", async (t) => {
   const { run, trace } = fixture(t);
   let rounds = 0;
@@ -391,12 +431,51 @@ test("missing or fabricated evidence, malformed findings and truncation cannot p
   }
 });
 
-test("empty follow-ups cannot erase an invalid proposed finding and assert a clean result", async (t) => {
+test("empty follow-ups cannot erase an invalid proposed finding in either conversation", async (t) => {
   const { run, trace } = fixture(t);
-  let calls = 0;
-  await assert.rejects(run(async (request) => answer(request, ++calls === 1
+  await assert.rejects(run(async (request) => answer(request, request.messages.length === 2
     ? { checked, findings: [{ ...finding, file: "missing.ts" }] } : clean)), /incomplete coverage/);
+  assert.equal(trace().agents[0].attempts, 2);
   assert.equal(trace().agents[0].completion, "invalid_submission");
+});
+
+test("a fresh conversation can independently support a clean review after malformed findings", async (t) => {
+  const { run, trace } = fixture(t);
+  const result = await run(async (request) => {
+    if (request.caller!.endsWith("#2")) return answer(request, clean);
+    return answer(request, request.messages.length === 2 ? { checked, findings: [null] } : clean);
+  });
+  assert.deepEqual(result.coverage, { completed: 1, planned: 1 });
+  const agent = trace().agents[0];
+  assert.equal(agent.attempts, 2);
+  assert.equal(agent.completion, "completed_clean");
+  assert.equal(agent.submitted, 1);
+});
+
+test("a fresh conversation preserves usable candidates, deduplication and submission counts", async (t) => {
+  const { run, trace } = fixture(t);
+  for (const retry of [clean, report]) {
+    const result = await run(async (request) => {
+      if (request.caller!.startsWith("verifier")) return answer(request, ballot);
+      if (request.caller!.endsWith("#2")) return answer(request, retry);
+      return answer(request, request.messages.length === 2 ? { checked, findings: [finding, null] } : clean);
+    });
+    const agent = trace().agents[0];
+    assert.equal(agent.attempts, 2);
+    assert.equal(agent.completion, "completed_with_findings");
+    assert.equal(agent.submitted, 2 + retry.findings.length);
+    assert.equal(agent.kept, 1);
+    assert.deepEqual(result.checks, [{ confirmed: 3, cast: 3 }]);
+  }
+});
+
+test("a fresh conversation that never submits has no checklist from the earlier attempt", async (t) => {
+  const { run, trace } = fixture(t);
+  await assert.rejects(run(async (request) => {
+    if (request.caller!.endsWith("#2")) throw new ModelError(500, "unavailable");
+    return answer(request, { checked, findings: [null] });
+  }), { coverage: { completed: 0, planned: 1 } });
+  assert.deepEqual(trace().agents[0].checked, []);
 });
 
 test("a failed reviewer leaves other jobs complete and configuration errors are never retried", async (t) => {

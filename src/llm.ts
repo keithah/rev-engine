@@ -98,7 +98,7 @@ const RETRY_DELAYS_MS = [1_000, 4_000, 10_000];
 const ATTEMPT_TIMEOUT_MS = 180_000;
 const MAX_OUTPUT_TOKENS = 16_000;
 
-function retryable(error: unknown): error is ModelError {
+export function retryable(error: unknown): error is ModelError {
   return error instanceof ModelError && (error.status === 408 || error.status === 429 || (error.status >= 500 && error.status < 600));
 }
 

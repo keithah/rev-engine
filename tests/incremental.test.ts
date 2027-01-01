@@ -8,7 +8,7 @@ import { swarmReview } from "../experiments/prototypes/swarm/review.ts";
 import { CHUNK_TASKS, GLOBAL_TASKS } from "../experiments/prototypes/swarm/tasks.ts";
 import { submitCheckedReview } from "../experiments/prototypes/swarm/prompts.ts";
 import { loadConfig } from "../src/config.ts";
-import type { Chat, ChatRequest } from "../src/llm.ts";
+import { ModelError, type Chat, type ChatRequest } from "../src/llm.ts";
 
 const alpha = "packages/alpha/source.js";
 const beta = "packages/beta/limits.js";
@@ -311,6 +311,20 @@ test("balanced runs require every planned second look before a copy can resume",
   process.env.RB_CONFIG_PROFILE = "balanced";
   assert.equal((await review()).callers.length, 12);
   assert.deepEqual((await review()).callers, Array(4).fill("global/together"));
+});
+
+test("a failed optional second look completes the review but prevents reuse of that job", async (t) => {
+  const { review } = fixture(t);
+  process.env.RB_CONFIG_PROFILE = "balanced";
+  let rounds = 0;
+  const first = await review(async (request) => {
+    if (request.caller === "c1/logic" && ++rounds === 4) throw new ModelError(500, "unavailable");
+    return answer(request);
+  });
+  assert.deepEqual(first.result.coverage, { completed: 3, planned: 3 });
+  const next = await review();
+  assert.equal(next.trace.incremental.reused, 1);
+  assert.deepEqual(next.callers, [...Array(4).fill("c1/logic"), ...Array(4).fill("global/together")]);
 });
 
 test("tool reads and evidence outside a reviewer's context require fresh investigation", async (t) => {

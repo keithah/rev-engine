@@ -5,7 +5,7 @@
 // and the arguments are checked as JSON before the loop accepts them.
 import { MIN_FALLBACK_MS, claudeCodeSettings, runClaudeCode } from "./claude-code.ts";
 import { EvidenceIndex, evidenceEnabled } from "./evidence.ts";
-import { ModelError, type Chat, type ChatMessage } from "./llm.ts";
+import { ModelError, retryable, type Chat, type ChatMessage } from "./llm.ts";
 import { readTools, type ToolDefinition, type Workspace } from "./tools.ts";
 
 /**
@@ -130,6 +130,7 @@ export function label(name: string, rawArguments: string): string {
 interface Held {
   submissions: Array<Record<string, unknown>>;
   partial: Record<string, unknown> | null;
+  awaitingSecondLook: boolean;
 }
 
 export async function runAgent(options: AgentOptions): Promise<Record<string, unknown>> {
@@ -152,12 +153,13 @@ export async function runAgent(options: AgentOptions): Promise<Record<string, un
     }
   }
   // What was handed in is kept, so a failure later on still returns that work.
-  const held: Held = { submissions: [], partial: null };
+  const held: Held = { submissions: [], partial: null, awaitingSecondLook: false };
   try {
     return await loop(options, held);
   } catch (error) {
-    // Salvaging a partial answer is unsafe when the caller requires checked coverage.
-    if (options.checkSubmission) throw error;
+    // Checked coverage survives a provider failure only while waiting for the
+    // first reply to an optional follow-up. Any new work requires validation.
+    if (options.checkSubmission && !(held.awaitingSecondLook && retryable(error))) throw error;
     if (held.submissions.length && options.secondLook) {
       options.log(`${options.caller ?? options.model}: second look failed, keeping the submissions so far: ${describe(error)}`);
       return options.secondLook.combine(held.partial ? [...held.submissions, held.partial] : held.submissions);
@@ -227,6 +229,7 @@ async function loop(options: AgentOptions, held: Held): Promise<Record<string, u
         throw error;
       }
     }
+    held.awaitingSecondLook = false;
     push(reply);
     if (options.checkSubmission && Date.now() > deadline) throw new SubmissionProblem("incomplete", "Submission arrived after the deadline.");
 
@@ -274,6 +277,7 @@ async function loop(options: AgentOptions, held: Held): Promise<Record<string, u
       } else {
         push({ role: "user", content });
       }
+      held.awaitingSecondLook = accepted;
       continue;
     }
     if (submission) {

@@ -25,7 +25,9 @@ In a profiled review, `swarm.json` keeps the existing `agents[].status` and adds
 | `truncated` | The response was cut off |
 | `invalid_submission` | Malformed submission or invalid proposed findings |
 
-A reviewer can correct an answer in its existing conversation up to twice, within its turn and time limits. The reviewer keeps usable proposals while investigating missing context. A job that times out or still lacks a valid submission can start one fresh conversation within the remaining budget. Completed clean jobs stay complete. The transport handles retries for provider errors. The swarm does not restart every job when one fails.
+A reviewer can correct an answer in its existing conversation up to twice, within its turn and time limits. An empty correction cannot clear a malformed finding. A job that times out or still lacks a valid submission can start one fresh conversation within the remaining budget. That conversation must supply its own checklist. It starts without earlier validation errors and keeps usable proposals for verification.
+
+If provider retries fail before an optional second look returns a reply, the job keeps its validated result for this run only. It cannot resume from incremental state on the next run. Once the reviewer responds, even with a tool request, it must complete the new work. Every required verification vote still counts toward coverage.
 
 `coverage.completed` and `coverage.planned` in `swarm.json` and `summary.coverage` in `inference.json` count reviewer jobs, including independent copies, plus one job per voter per verification batch once verification starts. For example, nine reviewers and three voters on each of two batches make 15 planned jobs. Retries add no jobs. A clean review has no batches. To count reviewer jobs alone, use `agents`. A voter must return one verdict with a reason for every finding in its batch. An explicit uncertain vote counts as a response. A missing vote leaves the review incomplete. A profiled swarm with incomplete coverage exits unsuccessfully even on a repeat attempt.
 

@@ -560,6 +560,7 @@ async function swarm(config: Config, baseChat: Chat, log: (message: string) => v
       }
       for (;;) {
         entry.attempts += 1;
+        progress?.beginAttempt();
         const caller = entry.attempts > 1 ? `${job.caller}#${entry.attempts}` : job.caller;
         try {
           const seatWorkspace = new Workspace(config.repoDir, config.diffPath, config.base);

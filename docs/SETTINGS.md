@@ -6,16 +6,16 @@ If you use the GitHub Action, set its inputs instead. They are listed in [INSTAL
 
 ## The model API
 
-The API engine sends review content only to the configured endpoint and refuses HTTP redirects. Remote endpoints must use HTTPS. HTTP is allowed only for local development at `localhost`, `127.0.0.1` or `[::1]`. URLs must not contain credentials, queries or fragments.
+The API engine sends review content only to the configured endpoint and any explicitly authorized [chat alternatives](inference.md#retries-and-alternate-endpoints). It refuses HTTP redirects. Remote endpoints must use HTTPS. HTTP is allowed only for local development at `localhost`, `127.0.0.1` or `[::1]`. URLs must not contain credentials, queries or fragments.
 
-For private repositories using OpenRouter, keep `RB_MODEL_BASE_URL=https://openrouter.ai/api/v1`, `RB_CONFIG_ENGINE=api` and `RB_CONFIG_FALLBACK=off`. A failed API request does not switch to Claude Code or another endpoint. OpenRouter still routes requests to the model providers selected by your routing settings. Enabling the Claude Code engine or a fallback explicitly authorizes sending review content to that service.
+For private repositories using OpenRouter, keep `RB_MODEL_BASE_URL=https://openrouter.ai/api/v1`, `RB_CONFIG_ENGINE=api` and `RB_CONFIG_FALLBACK=off`. Leave `REV_ENGINE_API_FALLBACKS` unset to keep API requests on this endpoint. OpenRouter still routes requests to the model providers selected by your routing settings. Enabling the Claude Code engine or a fallback explicitly authorizes sending review content to that service.
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `RB_MODEL_BASE_URL` | none, required | The API to call, such as `https://openrouter.ai/api/v1`. The client adds `chat/completions` or `responses`. |
 | `MODEL_API_KEY` | none, required | The key for that API. `OPENROUTER_API_KEY` is accepted only with the standard OpenRouter URL. Other endpoints require an explicit `MODEL_API_KEY`. |
 | `RB_MODEL_API` | `chat` | `chat` posts to `chat/completions`; `responses` posts to `responses`. Opt-in `auto` selects Responses for `api.openai.com` and its subdomains and chat elsewhere. |
-| `RB_MODEL_EXTRA_BODY` | none | A JSON object merged into every request body, for fields one endpoint accepts and another does not. The standard fields the client sets always win over it. |
+| `RB_MODEL_EXTRA_BODY` | none | A JSON object merged into each request body for the primary endpoint. The standard fields the client sets always win over it. Same-model chat alternatives receive only standard fields. |
 | `RB_MODEL_EXTRA_BODY_BY_MODEL` | none | A JSON object mapping a model name prefix to fields merged into that model's requests only, over `RB_MODEL_EXTRA_BODY`. The longest matching prefix wins. A field that is an object in both is merged one level deep. |
 
 `auto` selects only the request protocol. It never changes the configured URL, credential, engine or fallback settings. OpenRouter continues to use chat completions. A proxy or another Responses-compatible host needs an explicit `responses` selection because its hostname does not identify the API it implements. `RB_FALLBACK_API` accepts the same choices for an explicitly enabled fallback. Omitting either setting still selects `chat`.
@@ -72,6 +72,29 @@ Setting `RB_DETAILS_OUT` to a path makes the container also write the findings t
 Setting `RB_TRANSCRIPT_OUT` to a path makes the container also write every model conversation of the run there, including the code the reviewer read. `scripts/replay.ts` uses it to try prompt changes without a full review. The file holds the reviewed code, so keep it out of git like any other run output. With the Claude Code engine the conversations are rebuilt from Claude Code's output in the same format, without the model's reasoning.
 
 Setting `RB_CONTEXT_OUT` to a path makes the container write what each model read: every file and line range, every diff slice and every search with the lines it hit. It holds paths and line numbers only, no code. `scripts/local-run.sh` always sets it, and `scripts/coverage.ts` uses it to show whether the reviewer read the code behind each expected finding.
+
+## Inference efficiency
+
+These are engine environment variables. See the [migration guide](efficiency.md#try-the-pinned-engine) for the matching CLI. A profile does not select an engine, model or review mode. For [checked swarm reviews](swarm-efficiency.md), set `RB_CONFIG_ENGINE=api` and `RB_CONFIG_SWARM=on`. Shared prompt ordering applies to every swarm. The [source index](evidence.md) and completion checks require a profile.
+
+| Variable | Engine default | Meaning |
+|---|---|---|
+| `RB_CONFIG_PROFILE` | unset | `balanced` and `maximum-quality` keep fast second looks. `economy` follows up on unresolved work. Each profile enables reporting and adaptive API retries. |
+| `RB_CONFIG_SWARM_HEDGE` | `on` for fast reviews except economy, otherwise `off` | Allow a slow call to start one speculative duplicate. |
+| `RB_CONFIG_SWARM_CONCURRENCY` | 64 fast or 16 normal jobs, no global HTTP cap | An explicit positive integer limits the swarm job pool and simultaneous API attempts across origins. |
+| `RB_CONFIG_PROVIDER_CONCURRENCY` | uncapped | Simultaneous API attempts per origin. |
+| `RB_CONFIG_RPM`, `RB_CONFIG_TPM` | uncapped | Starts and estimated token reservations per origin in a rolling minute. |
+| `RB_CONFIG_PROVIDER_LIMITS` | unset | JSON overrides for concurrency, RPM and TPM by origin. See [scheduling](scheduling.md). |
+| `RB_CONFIG_CACHE_AWARE` | `off` | `on` starts one real reviewer first for each shared prefix, model and origin. |
+| `RB_SCHEDULER_DIR` | unset | Private local directory for sharing limits across processes. Without it, each process schedules independently. |
+| `RB_CONFIG_INCREMENTAL` | `off` | `on` opts in to [experimental incremental review](incremental.md). |
+| `RB_CONFIG_FULL_REVIEW` | `off` | `on` forces a full review even when incremental review is enabled. |
+| `RB_STATE_DIR` | unset | Private local review state directory outside the checkout. |
+| `RB_INFERENCE_OUT` | unset | Write [JSON and CSV reports](inference.md). A profile, pricing or chat alternatives also enable them beside `RB_OUT` unless a path is set. |
+| `RB_CONFIG_PRICING` | unset | [Prices and allowances](inference.md#prices-and-allowance) by model or origin and model, as JSON. |
+| `REV_ENGINE_API_FALLBACKS` | unset | Secret JSON array of up to three chat alternatives. Authorizes sending the full conversation to matching models. Keep it out of logs and recorded settings. |
+
+The swarm's target defaults to 60 seconds. Set `RB_CONFIG_SWARM_TARGET=0` for normal pace. A profiled swarm can use the full run budget by default. For a shorter cutoff at fast pace, set `RB_CONFIG_SWARM_LIMIT` to at least the target in seconds. Queue waits and retries consume the same budget. Incomplete profiled coverage fails the review.
 
 ## The Claude Code engine
 

@@ -30,6 +30,10 @@ When interrupted, only the usage observed so far is available.
 - Input includes cache reads and writes. Uncached input includes writes. Output
   includes reasoning. The cache hit rate divides total cached input by total input.
   For example, 50 hits in 100 tokens and 900 hits in 900 tokens give 95% overall.
+- For DeepSeek responses the engine accepts `prompt_cache_hit_tokens` and
+  `prompt_cache_miss_tokens`. When both are present their sum can supply
+  a missing input total. If they disagree with a reported total, the cache
+  split stays unknown. On a proxy, check which counters survive forwarding.
 - `latencyMs` measures a dispatched attempt including queue time. `requestLatencyMs`
   also includes previous attempts and backoff. Summary latency covers the run.
   Output speed uses elapsed service time excluding the queue, including prompt

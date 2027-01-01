@@ -1,23 +1,130 @@
-# Measuring inference efficiency
+# Inference efficiency
 
 A useful saving preserves who reviews the change, which evidence they receive
 and how their findings are checked. Keep the model, effort, task list, copy
 count, rich context, verifier and voting policy fixed for comparisons. Keep
 run output and labels in the ignored `runs/` directory.
 
+The fork supports an [isolated CLI installation](#try-the-pinned-engine)
+and an [offline comparison](#offline-comparison) that needs no API key.
+The [measured results](#offline-results) cover prompt bytes and simulated
+requests. Live cost and review quality remain open questions.
+
+## Try the pinned engine
+
+Use Git, Python 3 and Node 24. From the branch to review, clone the matching
+[CLI](https://github.com/keithah/rev-engine-cli) into a new directory.
+The installer fetches the exact fork commit named by `ENGINE_PIN` into
+`$REV_ENGINE_CACHE/engines/<commit>`, normally under `~/.cache/rev-engine`.
+It leaves the existing engine checkout, shell configuration and CLI in place.
+
+```sh
+trial="$HOME/.local/share/rev-engine-cli-trial"
+git clone --branch feature/inference-efficiency \
+  https://github.com/keithah/rev-engine-cli.git "$trial"
+review="$trial/bin/rev-engine"
+"$review" install-engine
+```
+
+Supply an authorized endpoint and key through `RB_MODEL_BASE_URL` and
+`MODEL_API_KEY` in the process environment or use the CLI's existing
+credential configuration. Use the exact model ID your endpoint accepts.
+The example assumes a five-request limit and a DeepSeek V4.1 Flash endpoint.
+Check the base, head, model and destination in a dry run first.
+
+```sh
+model=deepseek/deepseek-v4.1-flash
+"$review" --pinned-engine branch --repo . --engine api --swarm \
+  --model "$model" --profile balanced --swarm-concurrency 5 \
+  --token-report --cost-report --dry-run
+```
+
+Removing `--dry-run` starts a review and can incur charges. Start with a
+spending limit and a full balanced run against a previously reviewed commit.
+Compare findings and votes with the original review. To try conditional
+second looks and cache-aware scheduling together, run the following on
+the same commit. To measure scheduling separately, repeat the economy
+command with and without `--cache-aware`.
+
+```sh
+"$review" --pinned-engine branch --repo . --engine api --swarm \
+  --model "$model" --profile economy --swarm-concurrency 5 \
+  --provider-concurrency 5 --cache-aware --token-report --cost-report
+```
+
+- **Review policy.** [Balanced and maximum-quality](swarm-efficiency.md)
+  retain the fast swarm's additional looks and slow-call hedges. Economy
+  defaults to `--swarm-hedge off`. Each profile checks evidence and
+  coverage, keeps independent votes and uses the existing merge rules.
+  Leave profiles unset for the original completion policy. Shared prompt
+  ordering and cancellation of losing hedges also apply without a profile.
+- **Limits.** Match `--rpm` and `--tpm` to the endpoint's quotas if known.
+  Use the same private [scheduler directory](scheduling.md) and limits
+  across concurrent CLI runs. The CLI uses its cache by default for profiles.
+  Watch queue times and incomplete jobs, especially through a shared proxy.
+  Increase the time budget when needed. Cache-aware scheduling waits for
+  real work to finish and may increase latency.
+- **Routing.** Keep API alternatives off until every destination is approved
+  to receive the code. The CLI's `--api-fallback same-model` allows
+  [per-call failover](inference.md#retries-and-alternate-endpoints) on chat
+  endpoints. To keep Claude Code first, use the CLI's separate
+  `--swarm-fallback-profile` option for the API swarm after credential
+  exhaustion.
+- **Repeat reviews.** Leave [incremental review](incremental.md) off for
+  initial comparisons. Test `--incremental` against `--incremental --full-review`
+  on the same fixes. The latter forces a separate full review. Count matching
+  simultaneous invocations that share a run directory only once.
+- **Reports.** Review `out/inference.json` and `out/inference.csv` in each
+  private CLI run directory. See [accounting](inference.md) for prices,
+  allowances and missing usage, and [settings](SETTINGS.md#inference-efficiency)
+  for running the engine directly.
+
+### Roll back
+
+Return to the original CLI command and checkout. If retaining the new CLI,
+omit `--pinned-engine` and remove the trial options and any corresponding
+environment overrides. Restore any prior `REV_ENGINE_HOME`. To select an
+older tested pin, use its matching CLI revision and rerun `install-engine`.
+Each pin has its own checkout. No live service or credential changes are
+needed. Keep trial reports and state private.
+
+### Synchronize upstream
+
+Leave the pinned checkout detached and unmodified. In a separate full
+checkout of the fork, start from the branch carrying the optimizations.
+Add the upstream remote once. Merge on a new integration branch to avoid
+rewriting any published commits.
+
+```sh
+git remote add upstream https://github.com/laude-institute/rev-engine.git
+git fetch upstream main
+git switch -c sync/inference-efficiency
+git merge --no-ff --no-commit upstream/main
+```
+
+Resolve any conflicts, check the [behavior and measurement plan](#implementation-plan)
+and run `npm run check` before committing. For changes to prompts, the tool
+loop or the image, run the [ReviewBench smoke test](REVIEWBENCH.md)
+with `scripts/local-run.sh smoke --pr 0` as well.
+Repeat the offline comparison against the original baseline. Record new
+baselines separately so the two comparisons remain distinguishable. After
+review and publication, update the CLI's `ENGINE_PIN` to the full commit SHA,
+run `python3 -B -m unittest discover -s tests` in that checkout and verify
+the new pin with `install-engine` and a dry run.
+
 ## Implementation plan
 
-| Phase | Work | Check before rollout |
+| Phase | Implementation | Check before rollout |
 |---|---|---|
-| 0 | Trace inference and pin an upstream comparison point | Reproduce the same measurements with both sides at upstream |
-| 1 | Move deterministic shared context ahead of each task | Compare common prefixes per chunk and for whole-change reviewers |
-| 2 | Distinguish completed clean work from missing evidence, bound retries and cancel redundant calls | Exercise malformed, incomplete, slow and failed calls, preserve independent votes |
-| 3 | Index evidence by revision, path and line range | Keep all original hunks, unique lines, provenance and both revisions |
-| 4 | Schedule by provider, model and shared prefix | Test concurrent reviews under a five-request limit and rate limits |
-| 5 | Version review state and invalidate affected dependencies | Compare repeat reviews and fixes with forced full runs, keep skipping experimental |
-| 6 | Account for every request, including losing attempts | Reconcile tokens and charges with provider data, retain unknowns |
-| 7 | Expose opt-in profiles and reporting in the runner | Test compatibility, explicit model selection and rollback |
-| 8 | Compare pinned inputs offline, then use bounded matched live runs | Audit high-severity misses, false positives, coverage, verifier agreement, cost and failures |
+| 0 | [Upstream lifecycle](#request-lifecycle-at-upstream-d0302b8) and pinned comparison | Hold inputs and settings constant |
+| 1 | [Shared prompt prefixes](evidence.md) | Compare common prefixes per chunk and for whole-change reviewers |
+| 2 | [Checked completion](swarm-efficiency.md), bounded retries and hedge cancellation | Exercise malformed, incomplete, slow and failed calls, preserve independent votes |
+| 3 | [Evidence index](evidence.md#source-windows) | Keep all original hunks, unique lines, provenance and both revisions |
+| 4 | [Provider limits and scheduling](scheduling.md) | Test concurrent reviews under a five-request limit and rate limits |
+| 5 | [Experimental review state](incremental.md) | Compare repeat reviews and fixes with forced full runs, keep skipping experimental |
+| 6 | [Attempt accounting](inference.md) | Reconcile tokens and charges with provider data, retain unknowns |
+| 7 | [Optional pinned CLI](#try-the-pinned-engine) | Test compatibility, explicit model selection and rollback |
+| 8 | [Offline results](#offline-results) and [paired evaluation](#comparing-recorded-reviews) | Pending live checks of recall, false positives, coverage, verifier agreement, cost and failures |
 
 The checks are release criteria. A local simulation alone cannot establish
 equivalent review quality or provider savings.
@@ -62,8 +169,9 @@ network connection is needed.
 mkdir -p runs
 node scripts/benchmark-efficiency.ts --count 6 > runs/prefix.json
 node scripts/benchmark-efficiency.ts > runs/clean.json
-node scripts/benchmark-efficiency.ts --scenario finding > runs/verified.json
-node scripts/benchmark-efficiency.ts --profile balanced --prs-only > runs/prs.json
+node scripts/benchmark-efficiency.ts --count 6 --profile balanced > runs/balanced.json
+node scripts/benchmark-efficiency.ts --count 6 --profile maximum-quality \
+  --scenario finding > runs/verified.json
 ```
 
 The default corpus consists of 30 first-parent changes ending at
@@ -82,6 +190,27 @@ and squash subjects ending with `(#N)`. The result records the actual number
 available up to `--count` (1–50). Only the pinned engine and the current
 local engine are imported. Temporary local clones supply the same source
 trees, base rules and diffs to both. Keep custom corpus results private.
+
+The external sample uses 30 PRs from Express. To reproduce it with an
+existing checkout containing the commit and its history, set
+`EXPRESS_REPO` to that checkout. To prepare the sample from scratch, these
+optional Git commands need network access once.
+
+```sh
+EXPRESS_REPO=runs/express
+ref=2b40687138943154feb41dbf378b3c795db54c72
+git init "$EXPRESS_REPO"
+git -C "$EXPRESS_REPO" fetch --depth=110 https://github.com/expressjs/express.git "$ref"
+git -C "$EXPRESS_REPO" checkout --detach FETCH_HEAD
+```
+
+The comparison itself runs offline.
+
+```sh
+node scripts/benchmark-efficiency.ts --repo "$EXPRESS_REPO" \
+  --ref 2b40687138943154feb41dbf378b3c795db54c72 \
+  --prs-only --scenario finding > runs/express.json
+```
 
 The harness invokes each engine's real swarm with a stand-in chat function.
 It uses the human-mode fast defaults, rich context, all default tasks and
@@ -109,6 +238,49 @@ coverage is incomplete or the simulated verification fails.
   fresh conversations after the first. `independentVotes` counts distinct
   voters per proposal with a nonempty verdict. Offline coverage measures
   execution of the requested jobs. It cannot measure inspection quality.
+
+## Offline results
+
+The table compares upstream `d0302b8` with candidate `f8c5594`. Each pair
+shows upstream → candidate. Jobs and votes are equal on both sides. The
+six-PR sample is a subset of the 30 engine changes. Rows overlap and should
+be read separately.
+
+| Sample | Profile and scripted result | Calls | Reviewer retries | Completed jobs | Votes |
+|---|---|---:|---:|---:|---:|
+| 6 engine PRs | Economy, clean | 410 → 82 | 82 → 0 | 82/82 | 0 |
+| 6 engine PRs | Balanced, clean | 410 → 328 | 82 → 0 | 82/82 | 0 |
+| 6 engine PRs | Maximum-quality, finding | 422 → 346 | 76 → 0 | 82/82 | 18 |
+| 30 engine changes | Economy, clean | 1,910 → 382 | 382 → 0 | 382/382 | 0 |
+| 30 Express PRs | Economy, finding | 1,890 → 456 | 336 → 0 | 366/366 | 90 |
+
+| Sample | Profile and scripted result | Reusable initial bytes | Input bytes | Output bytes |
+|---|---|---:|---:|---:|
+| 6 engine PRs | Economy, clean | 5.14% → 74.11% | 54,103,047 → 9,863,841 | 222,370 → 44,474 |
+| 6 engine PRs | Balanced, clean | 5.14% → 74.11% | 54,103,047 → 39,985,920 | 222,370 → 177,896 |
+| 6 engine PRs | Maximum-quality, finding | 5.14% → 74.11% | 54,705,910 → 40,949,016 | 222,083 → 181,138 |
+| 30 engine changes | Economy, clean | 6.92% → 73.38% | 190,438,694 → 35,326,908 | 1,062,365 → 212,473 |
+| 30 Express PRs | Economy, finding | 5.12% → 71.04% | 100,107,154 → 20,625,188 | 1,038,429 → 224,519 |
+
+On the six engine PRs, the upstream figure exceeds the earlier 1–3%
+estimate. This test measures 19 groups and excludes one initial prefix per
+cold group. Before that deduction the common share was 6.69% → 97.73%.
+The candidate's reusable share falls within the earlier 72–75% estimate.
+The comparison includes both prompt reordering and evidence indexing.
+It cannot isolate the effect of ordering alone.
+
+On Express, economy sent 79.40% fewer serialized input bytes. Each side
+checked all 30 injected proposals with three voters each. A separate
+container smoke run on PR 0 counted 85 upstream and 17 economy HTTP calls
+against a local fixture returning complete, clean checklists.
+
+The stand-in answers immediately, always supplies evidence and never asks
+for missing context. This favors economy, which can stop at the first
+complete answer. Live reviewers can require more turns and encounter
+timeouts, cache evictions, rate limits and failed attempts. These runs
+establish neither the token reduction nor the cache hit rate on a provider.
+Actual charges, latency, provider failure rate, high-severity recall, overall
+recall, false positives and independent verifier accuracy remain unmeasured.
 
 ## Comparing recorded reviews
 

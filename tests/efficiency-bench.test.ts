@@ -1,9 +1,31 @@
 import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { compare, prefixes } from "../scripts/benchmark-efficiency.ts";
+import { compare, prefixes, UPSTREAM } from "../scripts/benchmark-efficiency.ts";
+
+test("unprofiled isolates the shared prompt while preserving clean retries on both engines", (t) => {
+  const cwd = join(import.meta.dirname, "..");
+  const env = { ...process.env, GIT_NO_LAZY_FETCH: "1", RB_CONFIG_PROFILE: "economy" };
+  if (spawnSync("git", ["cat-file", "-e", UPSTREAM + "^"], { cwd, env }).status !== 0) {
+    return t.skip("The offline comparison needs the pinned upstream history");
+  }
+  const result = JSON.parse(execFileSync(process.execPath, [
+    "scripts/benchmark-efficiency.ts", "--profile", "unprofiled", "--count", "1", "--prs-only",
+  ], { cwd, env, encoding: "utf8" }));
+  assert.equal(result.profile, "unprofiled");
+  const { original, candidate } = result;
+  assert.ok(original.completed > 0);
+  assert.equal(candidate.completed, original.completed);
+  for (const run of [original, candidate]) {
+    assert.equal(run.retries, run.completed);
+    assert.equal(run.calls, 5 * run.completed);
+  }
+  assert.equal(candidate.outputBytes, original.outputBytes);
+  assert.ok(candidate.reusableShare > 0.7 && candidate.reusableShare > original.reusableShare);
+});
 
 test("the common prefix counts UTF-8 bytes per group and charges the first cold reviewer", () => {
   const prompts = new Map([
@@ -82,6 +104,28 @@ test("a failed CLI run cannot claim stale coverage, and missing accounting stays
   assert.equal(result.candidate.uncachedTokens, null);
   assert.equal(result.candidate.inputTokens, null);
   assert.equal(result.candidate.actualUsd, null);
+});
+
+test("comparison keeps partial reviewer and ballot coverage and explicit unknown cache metrics", (t) => {
+  const { original, candidate, put, pr } = fixture(t);
+  put(original, "out/inference.json", { summary: {
+    inputTokens: 100, cachedTokens: 50, uncachedTokens: null, cacheHitRate: null,
+    coverage: { completed: 7, planned: 7 },
+  } });
+  put(candidate, "run.json", { meta: {
+    ...pr, exit: 1, seconds: 25, inference: {
+      inputTokens: null, cachedTokens: null, uncachedTokens: 38, coverage: { completed: 6, planned: 7 },
+    },
+  } });
+  const result = compare(original, candidate);
+  assert.equal(result.original.uncachedTokens, null);
+  assert.equal(result.original.cacheHitRate, null);
+  assert.deepEqual(result.original.reviewCoverage, { completed: 7, planned: 7 });
+  assert.equal(result.candidate.failed, true);
+  assert.equal(result.candidate.coverage, null);
+  assert.deepEqual(result.candidate.reviewCoverage, { completed: 6, planned: 7 });
+  assert.equal(result.candidate.uncachedTokens, 38);
+  assert.equal(result.candidate.cacheHitRate, null);
 });
 
 test("incompatible runs or duplicate labels cannot produce a score", (t) => {

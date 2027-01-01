@@ -9,7 +9,7 @@ import { parseArgs } from "node:util";
 import type { Chat } from "../src/llm.ts";
 import { splitDiff } from "../experiments/prototypes/swarm/chunks.ts";
 
-const UPSTREAM = "d0302b8df450ae90aaa2ade50bb7d1debeaf893c";
+export const UPSTREAM = "d0302b8df450ae90aaa2ade50bb7d1debeaf893c";
 const ROOT = resolve(import.meta.dirname, "..");
 
 function git(repo: string, ...args: string[]): string {
@@ -108,7 +108,9 @@ interface Input {
 
 async function replay(code: Awaited<ReturnType<typeof engine>>, input: Input, profile: string) {
   const { repo, directory, change, file, line } = input;
-  if (profile === "legacy") delete process.env.RB_CONFIG_PROFILE;
+  // Both engines use their default policy in the ordering comparison. Keep
+  // their output paths distinct so one trace can never stand in for the other.
+  if (profile === "legacy" || profile === "unprofiled") delete process.env.RB_CONFIG_PROFILE;
   else process.env.RB_CONFIG_PROFILE = profile;
   const out = join(directory, profile, change.head);
   mkdirSync(out, { recursive: true });
@@ -173,7 +175,7 @@ function aggregate(rows: Awaited<ReturnType<typeof replay>>[]) {
 
 async function benchmark(source: string | undefined, reference: string | undefined, count: number, prsOnly: boolean, profile: string, scenario: string) {
   if (!Number.isInteger(count) || count < 1 || count > 50) throw new Error("--count must be 1 to 50");
-  if (!["balanced", "economy", "maximum-quality"].includes(profile)) throw new Error("Unknown profile");
+  if (!["unprofiled", "balanced", "economy", "maximum-quality"].includes(profile)) throw new Error("Unknown profile");
   if (!["clean", "finding"].includes(scenario)) throw new Error("--scenario must be clean or finding");
   // The swarm reads process.env. Isolate it from local settings and avoid
   // remote fetches, checkout hooks and user-defined Git filters.
@@ -273,10 +275,12 @@ interface Findings {
 }
 
 interface Run {
-  meta: { repo: string; base: string; head: string; exit: number; seconds: number; model: string; attempts?: unknown[] };
+  meta: { repo: string; base: string; head: string; exit: number; seconds: number; model: string; attempts?: unknown[]; inference?: Summary };
 }
 
-type Summary = Partial<Record<"inputTokens" | "cachedTokens" | "outputTokens" | "actualUsd" | "estimatedUsd", number | null>>;
+type Summary = Partial<Record<"inputTokens" | "cachedTokens" | "uncachedTokens" | "cacheHitRate" | "outputTokens" | "actualUsd" | "estimatedUsd", number | null>> & {
+  coverage?: { completed: number; planned: number } | null;
+};
 
 function read<T>(path: string): T | null {
   return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : null;
@@ -289,7 +293,7 @@ function live(directory: string, side: "original" | "candidate", labels?: Labels
   const findings = failed ? null : read<Findings>(join(out, "findings.json"));
   if (!findings && !failed) throw new Error(`Missing ${side} findings`);
   const trace = failed ? null : read<Trace>(join(out, "swarm.json"));
-  const summary = read<{ summary: Summary }>(join(out, "inference.json"))?.summary;
+  const summary = meta?.inference ?? read<{ summary: Summary }>(join(out, "inference.json"))?.summary;
   // A legacy CLI result reports the final attempt alone. It cannot price a
   // failed attempt or disambiguate a missing cache counter from a genuine zero.
   const usage = (meta?.attempts?.length ?? 1) > 1 ? null : findings?.usage;
@@ -298,20 +302,25 @@ function live(directory: string, side: "original" | "candidate", labels?: Labels
   const outputTokens = (summary ? summary.outputTokens : usage?.completion_tokens || null) ?? null;
   const actualUsd = (summary ? summary.actualUsd : usage?.cost_usd) ?? null;
   const validCache = inputTokens !== null && cachedTokens !== null && cachedTokens >= 0 && cachedTokens <= inputTokens;
+  // Older reports lack these fields. An explicit null on a newer report
+  // means the measurement was unavailable across all attempts.
+  const uncachedTokens = summary?.uncachedTokens !== undefined ? summary.uncachedTokens : validCache ? inputTokens - cachedTokens : null;
+  const cacheHitRate = summary?.cacheHitRate !== undefined ? summary.cacheHitRate : validCache && inputTokens ? cachedTokens / inputTokens : null;
+  const counts = summary?.coverage;
+  const reviewCoverage = counts && Number.isSafeInteger(counts.completed) && Number.isSafeInteger(counts.planned)
+    && counts.completed >= 0 && counts.completed <= counts.planned ? { completed: counts.completed, planned: counts.planned } : null;
   const quality = labels && findings ? score(labels, side, findings.findings.length) : null;
   const pr = findings?.pr ?? meta!;
   return {
     identity: { repo: pr.repo.replace(/^https:\/\/github.com\//, ""), head: pr.head, base: pr.base },
     settings: { model: trace?.settings?.model ?? meta?.model, verifier: trace?.settings?.verifier },
     metrics: {
-      inputTokens, cachedTokens, outputTokens,
-      uncachedTokens: validCache ? inputTokens - cachedTokens : null,
-      cacheHitRate: validCache && inputTokens ? cachedTokens / inputTokens : null,
+      inputTokens, cachedTokens, outputTokens, uncachedTokens, cacheHitRate,
       actualUsd, estimatedUsd: summary?.estimatedUsd ?? null,
       usdPerConfirmed: quality?.confirmed && actualUsd != null ? actualUsd / quality.confirmed : null,
       durationMs: meta ? Math.round(meta.seconds * 1000) : findings?.usage?.time_in_ms ?? null,
       failed: failed ?? null, findings: findings?.findings.length ?? null,
-      coverage: trace ? coverage(trace) : null, quality,
+      coverage: trace ? coverage(trace) : null, reviewCoverage, quality,
       labeledVotes: labels && findings ? labeledVotes(trace, labels[side]) : null,
     },
   };

@@ -167,6 +167,8 @@ network connection is needed.
 
 ```sh
 mkdir -p runs
+node scripts/benchmark-efficiency.ts --profile unprofiled --count 6 --prs-only \
+  > runs/unprofiled.json
 node scripts/benchmark-efficiency.ts --count 6 > runs/prefix.json
 node scripts/benchmark-efficiency.ts > runs/clean.json
 node scripts/benchmark-efficiency.ts --count 6 --profile balanced > runs/balanced.json
@@ -267,7 +269,21 @@ estimate. This test measures 19 groups and excludes one initial prefix per
 cold group. Before that deduction the common share was 6.69% → 97.73%.
 The candidate's reusable share falls within the earlier 72–75% estimate.
 The comparison includes both prompt reordering and evidence indexing.
-It cannot isolate the effect of ordering alone.
+
+To separate the shared prompt changes from the profile features, the
+benchmark's `--profile unprofiled` option leaves `RB_CONFIG_PROFILE` unset
+for both engines. It is available only in the offline harness. Both sides
+receive the same scripted checklists, with no added coverage instructions
+or evidence indexing. This measures ordering and delimiter changes together.
+
+On the same six PRs and 19 groups, upstream `d0302b8` and the unprofiled
+engine at `701aa50` each completed 82/82 jobs, retried all 82 and made
+410 calls. Common share rose from 6.69% to 98.43%. After charging the
+first reviewer in each group, reusable bytes rose from 498,089 of
+9,692,233 (5.14%) to 7,240,145 of 9,710,253 (74.56%). Total serialized
+input grew slightly from 54,103,047 to 54,198,027 bytes. Output stayed
+at 222,370 bytes. Greater prefix overlap alone does not establish a
+reduction in billed tokens.
 
 On Express, economy sent 79.40% fewer serialized input bytes. Each side
 checked all 30 injected proposals with three voters each. A separate
@@ -293,9 +309,15 @@ Supply a wrapper run directory with `run.json` and `out/`, or a directory
 containing the engine's `findings.json` directly. The comparison checks
 repository and revisions, and checks reviewer and verifier models when
 recorded. Match all other settings manually. It reads optional `swarm.json`
-and `inference.json` from the output directory. A missing metric stays
-`null`. Legacy aggregate zero token counts are ambiguous, and a legacy
-multi-attempt final result cannot describe every attempt's usage.
+and `inference.json` from the output directory, preferring the CLI's
+aggregate `meta.inference` when present. A missing metric stays `null`.
+Legacy aggregate zero token counts are ambiguous, and a legacy multi-attempt
+final result cannot describe every attempt's usage.
+
+`coverage` describes reviewer jobs and votes from a successful swarm trace.
+`reviewCoverage` reports the engine's completed and planned work, including
+verification ballots. Failed CLI reviews can report partial `reviewCoverage`
+even when findings and trace metrics are unavailable.
 
 Optional labels use the following form. Each side lists the independently
 adjudicated match for each finding in output order. Use `null` for a false

@@ -161,6 +161,10 @@ export interface ReviewOutcome {
   findings: OutputFinding[];
   proposed: number;
   verified: boolean;
+  /** Independent reviewer jobs and verifier ballots with validated submissions. */
+  coverage?: { completed: number; planned: number };
+  /** Ranked findings with an actual majority of confirming votes. */
+  confirmedFindings?: number;
   /** The final findings before they were flattened for the findings file, in the same order. */
   ranked: Candidate[];
   /** Whether the change belongs in the project, when that was asked for and answered. */

@@ -362,3 +362,51 @@ test("auto reaches the configured destination with the resolved request format",
     assert.ok(sent);
   }
 });
+
+test("replays DeepSeek reasoning on tool turns without serializing transport metadata", async () => {
+  const sent: any[] = [];
+  const chat = createChat({
+    apiKey: "key", baseUrl: "https://example.test/v1", usage: emptyUsage(), effort: null,
+    fetchImpl: async (_, init) => {
+      sent.push(JSON.parse(String(init?.body)));
+      return Response.json({ provider: "Router", choices: [{ finish_reason: "length", message: {
+        reasoning_content: "keep verbatim", tool_calls: [{ id: "a", function: { name: "read_file", arguments: "{}" } }],
+      } }] });
+    },
+  });
+  const reply = await chat(directRequest);
+  assert.equal(reply.truncated, true);
+  assert.ok(!JSON.stringify(reply).includes("truncated"));
+  await chat({ ...directRequest, messages: [reply, { role: "tool", tool_call_id: "a", content: "file" }] });
+  assert.deepEqual(Object.keys(sent[0]).slice(0, 3), ["model", "tools", "messages"]);
+  assert.equal(sent[1].messages[0].reasoning_content, "keep verbatim");
+  assert.equal(sent[1].messages[0].truncated, undefined);
+  assert.equal(sent[1].messages[0].provider, undefined);
+});
+
+test("reserve failover time only for eligible alternatives and cap it for slow reasoning", async (t) => {
+  const timeouts: number[] = [];
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    timeouts.push(ms);
+    return new AbortController().signal;
+  });
+  const eligible = { baseUrl: "https://alternate.test", apiKey: "offline", model: directRequest.model };
+  const request = { ...directRequest, timeoutMs: 600_000 };
+  for (const fallbacks of [[], [{ ...eligible, model: "other" }], [eligible]]) {
+    const chat = createChat({
+      baseUrl: "https://primary.test", apiKey: "offline", effort: null, usage: emptyUsage(),
+      optimized: true, fallbacks, fetchImpl: replying({}),
+    });
+    await chat(request);
+    assert.deepEqual(timeouts.splice(0), [600_000, fallbacks[0] === eligible ? 540_000 : 600_000]);
+  }
+});
+
+test("marks incomplete Responses submissions as truncated outside of the conversation", async () => {
+  const chat = directClient(async () => Response.json({ status: "incomplete", output: textOutput }));
+  const reply = await chat(directRequest);
+  assert.equal(reply.truncated, true);
+  assert.ok(!JSON.stringify(reply).includes("truncated"));
+});

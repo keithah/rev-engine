@@ -4,7 +4,8 @@
 // Using a tool for the final answer works with any model that can call tools,
 // and the arguments are checked as JSON before the loop accepts them.
 import { MIN_FALLBACK_MS, claudeCodeSettings, runClaudeCode } from "./claude-code.ts";
-import { ModelError, type Chat, type ChatMessage } from "./llm.ts";
+import { EvidenceIndex, evidenceEnabled } from "./evidence.ts";
+import { ModelError, retryable, type Chat, type ChatMessage } from "./llm.ts";
 import { readTools, type ToolDefinition, type Workspace } from "./tools.ts";
 
 /**
@@ -24,13 +25,26 @@ export interface SecondLook {
   combine: (submissions: Array<Record<string, unknown>>) => Record<string, unknown>;
 }
 
+/** A recoverable problem with a model answer. Only our own feedback is sent back to the model. */
+export class SubmissionProblem extends Error {
+  readonly completion: "incomplete" | "invalid_submission" | "truncated";
+  constructor(completion: SubmissionProblem["completion"], feedback: string) {
+    super(feedback);
+    this.completion = completion;
+  }
+}
+
 export interface AgentOptions {
   chat: Chat;
   model: string;
   system: string;
   prompt: string;
   workspace: Workspace;
+  /** Complete source windows actually included in this prompt, before any tool reads. */
+  evidence?: EvidenceIndex | undefined;
   submit: ToolDefinition;
+  /** Require a complete answer. Throw SubmissionProblem to ask for a correction in this conversation. */
+  checkSubmission?: (value: Record<string, unknown>, truncated: boolean) => Promise<void>;
   /** Epoch milliseconds by which the submission must be in. */
   deadline: number;
   maxTurns: number;
@@ -73,7 +87,8 @@ function objectFromText(text: string): Record<string, unknown> | null {
  * first two. Null when no entry is complete.
  */
 export function completeEntries(text: string): Record<string, unknown> | null {
-  const list = /"([A-Za-z_]\w*)"\s*:\s*\[/.exec(text);
+  // A checked submission may put its checklist before its findings.
+  const list = /"(findings)"\s*:\s*\[/.exec(text) ?? /"([A-Za-z_]\w*)"\s*:\s*\[/.exec(text);
   if (!list) return null;
   const entries: unknown[] = [];
   let at = list.index + list[0].length;
@@ -115,6 +130,7 @@ export function label(name: string, rawArguments: string): string {
 interface Held {
   submissions: Array<Record<string, unknown>>;
   partial: Record<string, unknown> | null;
+  awaitingSecondLook: boolean;
 }
 
 export async function runAgent(options: AgentOptions): Promise<Record<string, unknown>> {
@@ -137,10 +153,13 @@ export async function runAgent(options: AgentOptions): Promise<Record<string, un
     }
   }
   // What was handed in is kept, so a failure later on still returns that work.
-  const held: Held = { submissions: [], partial: null };
+  const held: Held = { submissions: [], partial: null, awaitingSecondLook: false };
   try {
     return await loop(options, held);
   } catch (error) {
+    // Checked coverage survives a provider failure only while waiting for the
+    // first reply to an optional follow-up. Any new work requires validation.
+    if (options.checkSubmission && !(held.awaitingSecondLook && retryable(error))) throw error;
     if (held.submissions.length && options.secondLook) {
       options.log(`${options.caller ?? options.model}: second look failed, keeping the submissions so far: ${describe(error)}`);
       return options.secondLook.combine(held.partial ? [...held.submissions, held.partial] : held.submissions);
@@ -159,12 +178,17 @@ async function loop(options: AgentOptions, held: Held): Promise<Record<string, u
   const started = Date.now();
   const submitName = submit.function.name;
   const tools = [...readTools, submit];
+  const index = options.evidence ?? (evidenceEnabled()
+    ? new EvidenceIndex({ nwo: workspace.repoDir, base: workspace.base, head: process.env.RB_HEAD ?? "working-tree" })
+    : undefined);
+  const evidence = index?.conversation();
   const messages: ChatMessage[] = [
     { role: "system", content: options.system },
     { role: "user", content: options.prompt },
   ];
   let wrappingUp = false;
   let forcedChoiceWorks = true;
+  let corrections = 0;
   let contextChars = options.system.length + options.prompt.length;
   const push = (message: ChatMessage): void => {
     messages.push(message);
@@ -177,7 +201,7 @@ async function loop(options: AgentOptions, held: Held): Promise<Record<string, u
 
   for (let turn = 1; turn <= maxTurns; turn += 1) {
     const remaining = deadline - Date.now();
-    if (remaining <= 0) throw new Error(`${model} ran out of time before submitting`);
+    if (remaining <= 0) throw new SubmissionProblem("incomplete", `${model} ran out of time before submitting`);
     if (!wrappingUp && (turn === maxTurns || remaining <= wrapUpMs || contextChars > MAX_CONTEXT_CHARS)) wrapUp();
 
     // An ordinary turn must leave the wrap-up window untouched; the wrap-up turn gets all that is left.
@@ -192,11 +216,11 @@ async function loop(options: AgentOptions, held: Held): Promise<Record<string, u
       reply = await chat(wrappingUp && forcedChoiceWorks ? { ...request, forceTool: submitName } : request);
     } catch (error) {
       const rejected = error instanceof ModelError && error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429;
-      if (wrappingUp && forcedChoiceWorks && rejected) {
+      if (wrappingUp && forcedChoiceWorks && rejected && (!options.checkSubmission || error.status === 400 || error.status === 422)) {
         // Not every provider accepts a forced tool choice. Ask again and let the model choose.
         forcedChoiceWorks = false;
-        reply = await chat(request);
-      } else if (!wrappingUp && !rejected && deadline - Date.now() > 10_000) {
+        reply = await chat({ ...request, timeoutMs: deadline - Date.now() });
+      } else if (!options.checkSubmission && !wrappingUp && !rejected && deadline - Date.now() > 10_000) {
         // A slow or failing call used up the investigation time. Ask for the submission instead of giving up.
         log(`${who}: turn ${turn} failed (${describe(error)}); asking for the submission`);
         wrapUp();
@@ -205,13 +229,57 @@ async function loop(options: AgentOptions, held: Held): Promise<Record<string, u
         throw error;
       }
     }
+    held.awaitingSecondLook = false;
     push(reply);
+    if (options.checkSubmission && Date.now() > deadline) throw new SubmissionProblem("incomplete", "Submission arrived after the deadline.");
 
     const calls = reply.tool_calls ?? [];
     const elapsed = Math.round((Date.now() - started) / 1000);
     log(`${who}: turn ${turn} at ${elapsed}s: ${calls.map((call) => label(call.function.name, call.function.arguments)).join(", ") || "text"}`);
 
-    const submission = calls.find((call) => call.function.name === submitName);
+    const submissions = calls.filter((call) => call.function.name === submitName);
+    const submission = submissions[0];
+    if (options.checkSubmission && (submission || !calls.length || reply.truncated)) {
+      // A JSON fragment inside malformed text can look like an entire empty submission.
+      // Check the whole reply, including answers sent as text and the final forced turn.
+      let next: string | null;
+      let accepted = false;
+      try {
+        if (calls.length > 1) {
+          // Preserve every complete proposal as partial work. No parallel
+          // submission can close coverage, even if it looks valid in isolation.
+          for (const { function: { arguments: raw } } of submissions) {
+            const partial = parseObject(raw) ?? completeEntries(raw);
+            if (!partial) continue;
+            try { await options.checkSubmission(partial, true); }
+            catch (error) { if (!(error instanceof SubmissionProblem)) throw error; }
+          }
+          throw new SubmissionProblem("invalid_submission", `Call ${submitName} alone with a single valid JSON object.`);
+        }
+        const raw = submission?.function.arguments ?? reply.content ?? "";
+        const value = parseObject(raw);
+        const partial = value ? null : completeEntries(raw);
+        const truncated = Boolean(reply.truncated || partial);
+        if (value || partial) await options.checkSubmission((value ?? partial)!, truncated);
+        if (truncated) throw new SubmissionProblem("truncated", "Output cut off. Submit a complete, shorter answer.");
+        if (!value) throw new SubmissionProblem("invalid_submission", `Call ${submitName} alone with a single valid JSON object.`);
+        held.submissions.push(value);
+        accepted = true;
+        next = secondLook && !wrappingUp && deadline - Date.now() > 2 * wrapUpMs ? secondLook.message(held.submissions.length) : null;
+        if (!next) return secondLook && held.submissions.length > 1 ? secondLook.combine(held.submissions) : value;
+      } catch (error) {
+        if (!(error instanceof SubmissionProblem) || wrappingUp || deadline - Date.now() <= wrapUpMs || ++corrections > 2) throw error;
+        next = error.message;
+      }
+      const content = JSON.stringify({ ok: accepted, next });
+      if (calls.length) {
+        for (const call of calls) push({ role: "tool", tool_call_id: call.id, content });
+      } else {
+        push({ role: "user", content });
+      }
+      held.awaitingSecondLook = accepted;
+      continue;
+    }
     if (submission) {
       const value = parseObject(submission.function.arguments);
       held.partial = value ? null : completeEntries(submission.function.arguments) ?? held.partial;
@@ -239,8 +307,8 @@ async function loop(options: AgentOptions, held: Held): Promise<Record<string, u
     }
 
     for (const call of calls) {
-      push({ role: "tool", tool_call_id: call.id, content: await workspace.call(call.function.name, call.function.arguments) });
+      push({ role: "tool", tool_call_id: call.id, content: await workspace.call(call.function.name, call.function.arguments, evidence) });
     }
   }
-  throw new Error(`${model} did not submit within ${maxTurns} turns`);
+  throw new SubmissionProblem("incomplete", `${model} did not submit within ${maxTurns} turns`);
 }

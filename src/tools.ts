@@ -7,6 +7,7 @@ import { execFile } from "node:child_process";
 import { lstat, readFile, readdir, realpath, stat } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
+import type { ConversationEvidence } from "./evidence.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -60,14 +61,14 @@ export const readTools: ToolDefinition[] = [
   }),
 ];
 
-function numberedSlice(text: string, start: unknown, count: unknown): { content: string; total_lines: number } {
+function numberedSlice(text: string, start: unknown, count: unknown) {
   const lines = text.split("\n");
   if (lines.at(-1) === "") lines.pop();
   const first = Math.max(1, Math.floor(Number(start)) || 1);
   const size = Math.max(1, Math.min(MAX_READ_LINES, Math.floor(Number(count)) || MAX_READ_LINES));
-  const content = lines.slice(first - 1, first - 1 + size)
-    .map((line, index) => `${first + index}: ${line}`).join("\n").slice(0, MAX_READ_BYTES);
-  return { content, total_lines: lines.length };
+  const numbered = lines.slice(first - 1, first - 1 + size)
+    .map((line, index) => `${first + index}: ${line}`).join("\n");
+  return { content: numbered.slice(0, MAX_READ_BYTES), total_lines: lines.length, first, clipped: numbered.length > MAX_READ_BYTES };
 }
 
 /** The first and last line numbers a slice actually returned, after any cut for size. */
@@ -193,7 +194,7 @@ export class Workspace {
       }
       if (!info.isDirectory()) return;
       const entries = await readdir(path, { withFileTypes: true });
-      entries.sort((a, b) => a.name.localeCompare(b.name));
+      entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
       for (const entry of entries) {
         if (SKIPPED_DIRECTORIES.has(entry.name)) continue;
         await visit(join(path, entry.name));
@@ -207,11 +208,6 @@ export class Workspace {
   /** Every regular file in the checkout, up to a limit, as paths relative to the root. */
   async allFiles(limit: number): Promise<string[]> {
     return this.walk(await this.canonicalRoot(), limit);
-  }
-
-  private record(entry: ReadRecord, content: string): void {
-    const lines = sliceRange(content);
-    this.reads.push(lines ? { ...entry, lines } : entry);
   }
 
   private async search(query: unknown, path: unknown, ignoreCase: unknown): Promise<{ ok: true; results: Array<{ path: string; line: number; text: string }>; truncated: boolean }> {
@@ -232,29 +228,30 @@ export class Workspace {
     return { ok: true, results, truncated: false };
   }
 
-  private async dispatch(name: string, args: Record<string, unknown>): Promise<unknown> {
+  private async dispatch(name: string, args: Record<string, unknown>, evidence?: ConversationEvidence): Promise<unknown> {
+    const read = (text: string, source: "head" | "base" | "diff", path?: string) => {
+      const { content, total_lines, first, clipped } = numberedSlice(text, args.start_line, args.line_count);
+      // Keep the original coverage record even when we refer back to an earlier result.
+      const lines = sliceRange(content);
+      this.reads.push({ tool: name, ...(path ? { path } : {}), ...(lines ? { lines } : {}) });
+      return { ok: true, content: evidence?.slice(source, path ?? "", first, content, clipped) ?? content, total_lines };
+    };
     if (name === "read_diff") {
-      const slice = numberedSlice(await this.diff(), args.start_line, args.line_count);
-      this.record({ tool: name }, slice.content);
-      return { ok: true, ...slice };
+      return read(await this.diff(), "diff");
     }
     if (name === "read_file") {
       const path = await this.contained(args.path);
       const text = await this.textFile(path);
       const relativePath = safeRelativePath(args.path);
       this.opened.add(relativePath);
-      const slice = numberedSlice(text, args.start_line, args.line_count);
-      this.record({ tool: name, path: relativePath }, slice.content);
-      return { ok: true, ...slice };
+      return read(text, "head", relativePath);
     }
     if (name === "read_base_file") {
       const text = await this.baseFile(String(args.path ?? ""));
       if (text === null) throw new Error("file does not exist at the base revision");
       const relativePath = safeRelativePath(args.path);
       this.opened.add(relativePath);
-      const slice = numberedSlice(text, args.start_line, args.line_count);
-      this.record({ tool: name, path: relativePath }, slice.content);
-      return { ok: true, ...slice };
+      return read(text, "base", relativePath);
     }
     if (name === "list_files") {
       const files = await this.walk(await this.contained(args.path ?? ""), MAX_LIST_FILES);
@@ -264,19 +261,20 @@ export class Workspace {
     if (name === "search") {
       const found = await this.search(args.query, args.path, args.ignore_case);
       this.reads.push({ tool: name, query: String(args.query), hits: found.results.map(({ path, line }) => ({ path, line })) });
+      if (evidence) for (const hit of found.results) hit.text = evidence.search(hit);
       return found;
     }
     return { ok: false, error: "unknown tool" };
   }
 
   /** Runs one tool call and always returns a JSON string for the model. */
-  async call(name: string, rawArguments: string): Promise<string> {
+  async call(name: string, rawArguments: string, evidence?: ConversationEvidence): Promise<string> {
     let result: unknown;
     try {
       const parsed: unknown = JSON.parse(rawArguments || "{}");
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new SyntaxError("not an object");
       if (this.outputBytes > MAX_TOTAL_OUTPUT_BYTES) throw new Error("tool output budget is exhausted");
-      result = await this.dispatch(name, parsed as Record<string, unknown>);
+      result = await this.dispatch(name, parsed as Record<string, unknown>, evidence);
     } catch (error) {
       result = { ok: false, error: error instanceof SyntaxError ? "arguments must be a JSON object" : safeError(error) };
     }

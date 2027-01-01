@@ -10,6 +10,7 @@ import { loadConfig } from "../src/config.ts";
 import { naiveReview } from "../src/naive.ts";
 import { claudeCodeChat, claudeCodeProblem, claudeCodeSettings, claudeLoginProblem, claudeModel, serveTools } from "../src/claude-code.ts";
 import { NOT_INSTALLED } from "../src/claude-cli.ts";
+import { Inference } from "../src/inference.ts";
 import { emptyUsage, type ChatMessage, type ChatRequest, type Usage } from "../src/llm.ts";
 import { submitReview } from "../src/prompts.ts";
 import { readTools, type Workspace } from "../src/tools.ts";
@@ -143,15 +144,17 @@ interface Overrides {
   maxTurns?: number;
   secondLook?: SecondLook;
   effort?: string;
+  inference?: Inference;
   usage?: Usage;
   usageByCaller?: Map<string, Usage>;
 }
 
 function run(command: string, overrides: Overrides = {}, logs: string[] = []) {
-  const { usage, usageByCaller, transcript, ...rest } = overrides;
+  const { usage, usageByCaller, transcript, inference, ...rest } = overrides;
   return runAgent({
     chat: claudeCodeChat({
       effort: "high", command, ...(usage ? { usage } : {}), ...(usageByCaller ? { usageByCaller } : {}),
+      ...(inference ? { inference } : {}),
       ...(transcript ? { transcript: (caller: string, model: string, messages: ChatMessage[]) => void transcript.push({ caller, model, messages }) } : {}),
     }),
     model: "anthropic/claude-opus-5.5", system: "system", prompt: "prompt", workspace, submit: submitReview,
@@ -210,7 +213,7 @@ test("a direct call must start a conversation and offer only the tool to answer 
   await assert.rejects(chat({ ...request, tools: [...readTools, submitReview] }), /offers one tool to answer with/);
   await assert.rejects(chat({ ...request, tools: [] }), /offers one tool to answer with/);
   await assert.rejects(chat({ ...request, messages: [...request.messages, { role: "assistant", content: "earlier" }] }), /starts a conversation/);
-  await assert.rejects(chat(request), /claude exited with code 1: script ran out/);
+  await assert.rejects(chat(request), /claude exited with code 1: no result/);
 });
 
 test("the naive baseline runs on the engine", async () => {
@@ -575,13 +578,30 @@ test("an investigation that grows past the conversation size limit is stopped an
 test("an investigation that runs into the wrap-up time is stopped and asked for its answer", async () => {
   const claude = fake([{ hang: true }, done([{ file: "a.ts" }], 2)]);
   const logs: string[] = [];
-  assert.deepEqual(await run(claude.command, { deadline: Date.now() + 6_000, wrapUpMs: 5_000 }, logs), { findings: [{ file: "a.ts" }] });
+  const inference = new Inference();
+  assert.deepEqual(await run(claude.command, { deadline: Date.now() + 6_000, wrapUpMs: 5_000, inference }, logs), { findings: [{ file: "a.ts" }] });
+  assert.deepEqual(inference.attempts.map((row) => row.status), ["timeout", "success"]);
 
   const [first, second, ...more] = claude.calls();
   assert.equal(more.length, 0);
   assert.equal(flag(second!, "--resume"), flag(first!, "--session-id"));
   assert.match(second!.stdin, /^Stop investigating/);
   assert.ok(logs.some((line) => line.includes("stopped to keep time for the answer")));
+});
+
+test("cancelling a running direct call records a cancellation", async (t) => {
+  const claude = fake([{ hang: true }]);
+  const inference = new Inference();
+  const chat = claudeCodeChat({ effort: null, command: claude.command, inference });
+  const controller = new AbortController();
+  const reply = chat({ model: "opus", messages: [], tools: [submitReview], timeoutMs: 30_000, signal: controller.signal });
+  try {
+    await t.waitFor(() => assert.equal(claude.calls().length, 1));
+  } finally {
+    controller.abort();
+    await assert.rejects(reply, { name: "AbortError" });
+  }
+  assert.deepEqual(inference.attempts.map((row) => row.status), ["cancelled"]);
 });
 
 test("a claude that ignores the stop signal is killed", { timeout: 30_000 }, async () => {
@@ -633,7 +653,13 @@ test("interrupted usage counts each message once and leaves cost unknown", { tim
   const claude = fake([{ hang: true, events: [partial, partial] }, done([], 2)]);
   const usage = emptyUsage();
   const usageByCaller = new Map<string, Usage>();
-  await run(claude.command, { usage, usageByCaller });
+  const inference = new Inference();
+  await run(claude.command, { usage, usageByCaller, inference });
+  const { attempts, summary } = inference.report({ succeeded: true, coverage: null, confirmedFindings: 0 });
+  assert.deepEqual(attempts.map((row) => row.status), ["context_limit", "success"]);
+  assert.equal(attempts[0]!.outputTokens, 30);
+  assert.equal(summary.wasted, 1);
+  assert.equal(summary.cancelled, 0);
   assert.deepEqual(usage, { calls: 3, promptTokens: 520, completionTokens: 80, cachedTokens: 320, costUsd: null });
   assert.deepEqual(usageByCaller.get("s1"), usage);
   assert.deepEqual(claude.calls().map((call) => flag(call, "--max-turns")), ["7", "3"]);
@@ -722,4 +748,26 @@ test("the entry point writes the merge verdict beside the findings file, and non
   await promisify(execFile)(process.execPath, [join(import.meta.dirname, "../src/main.ts")], { timeout: 30_000, env: { ...env, RB_OUT: join(dir, "off", "findings.json") } });
   assert.equal(JSON.parse(readFileSync(join(dir, "off", "findings.json"), "utf8")).findings.length, 1);
   assert.equal(existsSync(join(dir, "off", "merge_verdict.json")), false);
+});
+
+test("CLI accounting uses final disjoint usage and reports API prices as estimates, with no raw errors", async () => {
+  const inference = new Inference();
+  const claude = fake([
+    done([], 2, [{ type: "assistant", message: { id: "m1", usage: { input_tokens: 1000 }, content: [] } }]),
+    { exit: 1, stderr: "Invalid API key secret-credential\nsource code" },
+  ]);
+  const chat = claudeCodeChat({ effort: null, command: claude.command, inference });
+  const request = { model: "opus", messages: [], tools: [submitReview], timeoutMs: 30_000 };
+  await chat(request);
+  await assert.rejects(chat(request), (err: unknown) => err instanceof Error && /Invalid API key/.test(err.message) && !/secret|source/.test(err.message));
+  const [success, failed] = inference.attempts;
+  assert.equal(success!.inputTokens, 400);
+  assert.equal(success!.cachedTokens, 300);
+  assert.equal(success!.uncachedTokens, 100);
+  assert.equal(success!.cacheWriteTokens, 90);
+  assert.equal(success!.actualUsd, null);
+  assert.equal(success!.estimatedUsd, 0.25);
+  assert.equal(failed!.status, "failed");
+  assert.equal(failed!.inputTokens, null);
+  assert.doesNotMatch(JSON.stringify(inference.attempts), /secret|source/);
 });

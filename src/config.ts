@@ -26,6 +26,8 @@ export interface Config {
   engine: "api" | "claude-code";
   /** The OpenAI-compatible API the api engine calls; null with the claude-code engine. */
   endpoint: Endpoint | null;
+  /** Binds incremental state to the ordered chat alternatives without retaining their credentials here. */
+  apiFallbackDigest?: string;
   /**
    * With the claude-code engine, how claude is signed in: a token or key in the
    * environment, or else the login of the claude CLI on this machine ("cli").

@@ -2,6 +2,7 @@
 // context a chunk's agents start with, so a cheap model spends few turns finding it.
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import type { EvidenceIndex } from "../../../src/evidence.ts";
 import { GENERATED } from "../../../src/review.ts";
 
 const execFileAsync = promisify(execFile);
@@ -34,6 +35,14 @@ export interface Hunk {
   size: number;
 }
 
+/** Raw diff line numbers, with one entry per head line starting at hunk.start. */
+interface Position {
+  first: number;
+  last: number;
+  head: number[];
+}
+export type HunkPositions = Map<Hunk, Position>;
+
 export interface FileDiff {
   path: string;
   hunks: Hunk[];
@@ -51,19 +60,23 @@ export interface Chunk {
   units: Unit[];
 }
 
-/** The files a diff changes at head, each with its hunks. Deleted files are left out, because nothing in them can be cited. */
-export function splitDiff(diff: string): FileDiff[] {
+/** The files a diff changes at head. Keep optional raw line positions separate
+ * from the hunks so earlier edits don't change an unrelated chunk's hash. */
+export function splitDiff(diff: string, positions?: HunkPositions): FileDiff[] {
   const files: FileDiff[] = [];
   let file: FileDiff | null = null;
   let hunk: { start: number; lines: string[]; size: number; headLines: number } | null = null;
   let inHeader = false;
+  let position: Position | undefined;
   const closeHunk = (): void => {
     if (file && hunk) {
-      file.hunks.push({ start: hunk.start, end: hunk.start + Math.max(hunk.headLines, 1) - 1, text: hunk.lines.join("\n"), size: hunk.size });
+      const parsed = { start: hunk.start, end: hunk.start + Math.max(hunk.headLines, 1) - 1, text: hunk.lines.join("\n"), size: hunk.size };
+      file.hunks.push(parsed);
+      if (position) positions?.set(parsed, position);
     }
     hunk = null;
   };
-  for (const line of diff.split("\n")) {
+  for (const [index, line] of diff.split("\n").entries()) {
     if (line.startsWith("diff --git ")) {
       closeHunk();
       file = null;
@@ -81,6 +94,7 @@ export function splitDiff(diff: string): FileDiff[] {
     const header = line.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
     if (header) {
       closeHunk();
+      if (positions) position = { first: index + 1, last: index + 1, head: [] };
       inHeader = false;
       if (file) hunk = { start: Number(header[1]), lines: [line], size: 0, headLines: 0 };
       continue;
@@ -88,13 +102,11 @@ export function splitDiff(diff: string): FileDiff[] {
     if (inHeader || !hunk) continue;
     const current: { lines: string[]; size: number; headLines: number } = hunk;
     current.lines.push(line);
-    if (line.startsWith("+")) {
-      current.size += 1;
+    if (position && line) position.last = index + 1;
+    if (line.startsWith("+") || line.startsWith("-")) current.size += 1;
+    if (line.startsWith("+") || line.startsWith(" ")) {
       current.headLines += 1;
-    } else if (line.startsWith("-")) {
-      current.size += 1;
-    } else if (line.startsWith(" ")) {
-      current.headLines += 1;
+      position?.head.push(index + 1);
     }
   }
   closeHunk();
@@ -184,7 +196,7 @@ export interface Mention {
  * alternation is far faster than one fixed string per name: for 55 names in a small
  * repository, 0.2 seconds against 10.
  */
-export async function findMentions(repoDir: string, names: string[]): Promise<Map<string, Mention[]>> {
+export async function findMentions(repoDir: string, names: string[], incomplete?: () => void): Promise<Map<string, Mention[]>> {
   const found = new Map<string, Mention[]>(names.map((name) => [name, []]));
   const safe = names.filter((name) => /^[A-Za-z_]\w*$/.test(name));
   if (!safe.length) return found;
@@ -198,6 +210,7 @@ export async function findMentions(repoDir: string, names: string[]): Promise<Ma
   } catch (error) {
     // git grep exits with 1 when nothing matches. A timeout or other failure keeps what was found
     // so far; a last line cut short only shortens the text shown for that mention.
+    if ((error as { code?: number }).code !== 1) incomplete?.();
     stdout = (error as { stdout?: string }).stdout ?? "";
   }
   const words = new Map(safe.map((name) => [name, new RegExp(`(^|[^\\w])${name}([^\\w]|$)`)]));
@@ -221,7 +234,7 @@ export function numbered(text: string, first: number, last: number): string {
 }
 
 /** What a chunk's agents see: its hunks, the file around each unit, and where its names are used. */
-export async function chunkContext(chunk: Chunk, headFile: (path: string) => Promise<string | null>, mentions: Map<string, Mention[]>): Promise<string> {
+export async function chunkContext(chunk: Chunk, headFile: (path: string) => Promise<string | null>, mentions: Map<string, Mention[]>, evidence?: EvidenceIndex): Promise<string> {
   const parts: string[] = [];
   let windowLines = MAX_CHUNK_WINDOW_LINES;
   for (const unit of chunk.units) {
@@ -233,15 +246,25 @@ export async function chunkContext(chunk: Chunk, headFile: (path: string) => Pro
       continue;
     }
     const text = await headFile(unit.path);
-    const window = text === null ? "(the file cannot be shown; read it with read_file)" : numbered(text, first, last);
     windowLines -= last - first + 1;
+    if (evidence && text !== null) {
+      // Diff lines have their own meaning, including removals. Keep every hunk verbatim.
+      evidence.add("head", unit.path, text, first, last, "changed");
+      parts.push(hunks);
+      continue;
+    }
+    const window = text === null ? "(the file cannot be shown; read it with read_file)" : numbered(text, first, last);
     parts.push(`${hunks}\n\n<file_after_change path="${unit.path}" lines="${first}-${last}">\n${window}\n</file_after_change>`);
   }
   const inChunk = (mention: Mention): boolean => chunk.units.some((unit) =>
     unit.path === mention.path && unit.hunks.some((hunk) => mention.line >= hunk.start && mention.line <= hunk.end));
   const listed = chunkSymbols(chunk).map((name) => {
     const others = (mentions.get(name) ?? []).filter((mention) => !inChunk(mention));
-    const rows = others.map((mention) => `  ${mention.path}:${mention.line}: ${mention.text}`).join("\n");
+    const rows = others.map(({ path, line, text }) => {
+      if (!evidence) return `  ${path}:${line}: ${text}`;
+      evidence.mention(path, line, text, name);
+      return `  ${path}:${line}`;
+    }).join("\n");
     return `- ${name}\n${rows || "  (no other mentions found)"}`;
   });
   if (listed.length) parts.push(`Mentions of names this chunk touches, found by a whole-word search of the checkout after the change. Lists stop at ${MAX_MENTIONS_PER_SYMBOL} mentions; search for more when you need them.\n${listed.join("\n")}`);

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -73,6 +73,21 @@ test("a signed-out claude with no fallback is a setup error", async (t) => {
   assert.match(stderr, /claude is not signed in/);
 });
 
+test("a repeat optimized swarm with no checklist exits unsuccessfully without publishing empty findings", async (t) => {
+  const { env, dir } = signedOut(t);
+  mkdirSync(join(dir, "out"));
+  const { url } = await fallbackServer(t);
+  const { code, stderr } = await run({
+    ...env, RB_ATTEMPT: "2", RB_CONFIG_ENGINE: "api", RB_CONFIG_SWARM: "on", RB_CONFIG_PROFILE: "economy",
+    RB_CONFIG_SWARM_TASKS: "promise", RB_CONFIG_MAX_TURNS: "2", RB_MODEL_BASE_URL: url, MODEL_API_KEY: "synthetic",
+  });
+  assert.equal(code, 1, stderr);
+  assert.match(stderr, /incomplete coverage/);
+  assert.ok(!existsSync(env.RB_OUT!));
+  const report = JSON.parse(readFileSync(join(dir, "out", "inference.json"), "utf8"));
+  assert.deepEqual(report.summary.coverage, { completed: 0, planned: 1 });
+});
+
 test("a signed-out claude with a fallback reviews every pass on the fallback model", async (t) => {
   const { env } = signedOut(t);
   const { requests, url } = await fallbackServer(t);
@@ -141,4 +156,82 @@ test("a login check that crashed fails the first attempt for a retry, and a repe
   assert.equal(code, 0, stderr);
   assert.match(stderr, /attempt 2 also could not check the claude login/);
   assert.deepEqual(JSON.parse(readFileSync(env.RB_OUT!, "utf8")).findings, []);
+});
+
+test("inference JSON and CSV cannot overwrite review outputs through aliased directories", async (t) => {
+  const { dir, env } = signedOut(t);
+  symlinkSync(dir, join(dir, "alias"), "dir");
+  // The output directory and the individual files do not exist yet.
+  const report = join(dir, "alias", "out", "report.json");
+  for (const [key, file] of [["RB_OUT", "report.json"], ["RB_DETAILS_OUT", "report.csv"]] as const) {
+    const { code, stderr } = await run({ ...env, [key]: join(dir, "out", file), RB_INFERENCE_OUT: report });
+    assert.equal(code, 2, stderr);
+    assert.match(stderr, /RB_INFERENCE_OUT and its CSV file must be separate/);
+    assert.doesNotMatch(stderr, /reviewing/);
+  }
+  assert.ok(!existsSync(join(dir, "out")));
+});
+
+test("a review output symlink cannot point to the inference report even before it exists", async (t) => {
+  const { dir, env } = signedOut(t);
+  const report = join(dir, "report.json");
+  const details = join(dir, "details.json");
+  symlinkSync("report.json", details);
+  for (const existing of [false, true]) {
+    if (existing) writeFileSync(report, "previous report");
+    const { code, stderr } = await run({ ...env, RB_DETAILS_OUT: details, RB_INFERENCE_OUT: report });
+    assert.equal(code, 2, stderr);
+    assert.match(stderr, /RB_INFERENCE_OUT and its CSV file must be separate/);
+    assert.doesNotMatch(stderr, /reviewing/);
+  }
+  assert.equal(readFileSync(report, "utf8"), "previous report");
+});
+
+test("the entry point saves failed Claude and successful fallback attempts together without changing findings usage", async (t) => {
+  const { dir, env } = signedOut(t);
+  const { url } = await fallbackServer(t);
+  // Different files under the same aliased directory are valid.
+  symlinkSync(dir, join(dir, "alias"), "dir");
+  const report = join(dir, "alias", "out", "inference.json");
+  const { code, stderr } = await run({
+    ...env, FAKE_SIGNED_IN: "1", RB_CONFIG_FALLBACK: "vendor/fallback", FALLBACK_API_KEY: "synthetic",
+    RB_FALLBACK_BASE_URL: url, RB_INFERENCE_OUT: report,
+  });
+  assert.equal(code, 0, stderr);
+  const raw = readFileSync(report, "utf8");
+  const written = JSON.parse(raw);
+  assert.equal(written.summary.succeeded, true);
+  assert.equal(written.summary.inputTokens, null);
+  assert.equal(written.summary.observed.inputTokens, 10);
+  assert.equal(written.fallback.attempts, 1);
+  assert.equal(written.byProvider["claude-code"].wasted, 1);
+  assert.equal(JSON.parse(readFileSync(env.RB_OUT!, "utf8")).usage.prompt_tokens, 10);
+  const csv = readFileSync(join(dir, "out", "inference.csv"), "utf8");
+  assert.doesNotMatch(raw + csv + stderr, /synthetic|export const a/);
+  assert.match(stderr, /inference: 2 attempts/);
+});
+
+test("inference output survives a failed review and never claims success", async (t) => {
+  const { dir, env } = signedOut(t);
+  const { code, stderr } = await run({ ...env, FAKE_SIGNED_IN: "1", RB_CONFIG_PROFILE: "economy" });
+  assert.equal(code, 1, stderr);
+  const report = JSON.parse(readFileSync(join(dir, "out", "inference.json"), "utf8"));
+  assert.equal(report.summary.succeeded, false);
+  assert.equal(report.summary.attempts, 1);
+  assert.equal(report.summary.confirmedFindings, null);
+  assert.equal(report.summary.coverage, null);
+  assert.equal(report.attempts[0].status, "failed");
+});
+
+test("an optimized swarm failure still exits nonzero on a repeat", async (t) => {
+  const { dir, env } = signedOut(t);
+  const { url, requests } = await fallbackServer(t);
+  const { code, stderr } = await run({
+    ...env, RB_CONFIG_ENGINE: "api", RB_MODEL_BASE_URL: url, MODEL_API_KEY: "synthetic",
+    RB_CONFIG_PROFILE: "economy", RB_CONFIG_SWARM: "on", RB_ATTEMPT: "2", RB_DIFF: join(dir, "missing.patch"),
+  });
+  assert.equal(code, 1, stderr);
+  assert.equal(requests.length, 0);
+  assert.throws(() => readFileSync(env.RB_OUT!, "utf8"), /ENOENT/);
+  assert.equal(JSON.parse(readFileSync(join(dir, "out", "inference.json"), "utf8")).summary.succeeded, false);
 });

@@ -140,6 +140,22 @@ test("keeps the first submission when the second look fails", async () => {
   assert.deepEqual(await runAgent({ ...options(chat), secondLook }), { findings: ["first"] });
 });
 
+test("checked second looks keep all accepted rounds only on a provider failure", async () => {
+  const first = toolCall("submit_review", '{"findings":["first"]}');
+  const second = toolCall("submit_review", '{"findings":["second"]}', "c2");
+  const secondLook = {
+    message: () => "look again",
+    combine: (submissions: Array<Record<string, unknown>>) => ({ findings: submissions.flatMap((item) => item.findings) }),
+  };
+  const checkSubmission = async () => {};
+  const { chat } = scripted([first, second, new ModelError(500, "unavailable")]);
+  assert.deepEqual(await runAgent({ ...options(chat), secondLook, checkSubmission }), { findings: ["first", "second"] });
+  for (const error of [new ModelError(401, "authentication failed"), new Error("application error")]) {
+    const failed = scripted([first, error]);
+    await assert.rejects(runAgent({ ...options(failed.chat), secondLook, checkSubmission }), error);
+  }
+});
+
 test("skips the second look when little time is left", async () => {
   const { chat, requests } = scripted([toolCall("submit_review", '{"findings":["only"]}')]);
   const secondLook = { message: () => "look again", combine: () => ({ findings: [] }) };

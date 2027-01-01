@@ -450,9 +450,6 @@ export function createChat(options: ClientOptions): Chat {
     const targets: Destination[] = [options, ...fallbacks.filter((entry) => entry.model === request.model && entry.baseUrl !== options.baseUrl)];
     const providers = targets.map((target) => new URL(target.baseUrl).origin);
     const id = options.inference?.request() ?? 0;
-    const wait = async (ms: number): Promise<void> => {
-      try { await delay(ms, undefined, { signal }); } catch { throw aborted(request.signal); }
-    };
     // Reuse serialization across retries. Keep a separate standard-only body for alternates.
     const primary = JSON.stringify(responses ? responsesBody(request) : chatBody(request, false));
     let alternate: string | undefined;
@@ -460,6 +457,13 @@ export function createChat(options: ClientOptions): Chat {
     let attempt = 0;
     let next = 0;
     let queued = Date.now();
+    // Local cooldown and backoff count toward the request deadline. Preserve
+    // any time already spent in the scheduler before a provider was skipped.
+    const wait = async (ms: number): Promise<void> => {
+      const start = Date.now();
+      try { await delay(ms, undefined, { signal }); } catch { throw aborted(request.signal); }
+      queued += Date.now() - start;
+    };
     const tried = new Set<number>();
     let retryAt = 0;
     for (;;) {
@@ -479,7 +483,6 @@ export function createChat(options: ClientOptions): Chat {
       if (last && tried.has(index) && retryAt > now) {
         if (retryAt >= deadline) throw last;
         await wait(retryAt - now);
-        queued += Date.now() - now;
         retryAt = 0;
         continue;
       }

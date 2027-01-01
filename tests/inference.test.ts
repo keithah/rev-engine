@@ -103,6 +103,23 @@ test("Retry-After supports seconds and dates and bounds retries by the request d
   assert.equal(count, 1);
 });
 
+test("local circuit cooldown counts toward request latency but not the scheduler queue", async () => {
+  const inference = new Inference();
+  let calls = 0;
+  const chat = createChat({
+    ...primary, usage: emptyUsage(), inference, optimized: true,
+    fetchImpl: async () => ++calls === 1
+      ? new Response(null, { status: 429, headers: { "retry-after": "2" } })
+      : reply(),
+  });
+  await chat(request);
+  const retry = inference.attempts[1]!;
+  assert.equal(retry.status, "success");
+  assert.ok(retry.requestLatencyMs >= 1_900);
+  assert.ok(retry.queueMs < 500);
+  assert.ok(retry.requestLatencyMs - retry.latencyMs >= 1_900);
+});
+
 test("only failed requests fail over, respecting the open circuit, endpoint credentials and same-model constraint", async () => {
   const inference = new Inference();
   const requests: { url: string; auth: string | null; body: Record<string, unknown> }[] = [];

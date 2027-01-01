@@ -34,8 +34,9 @@ When interrupted, only the usage observed so far is available.
   `prompt_cache_miss_tokens`. When both are present their sum can supply
   a missing input total. If they disagree with a reported total, the cache
   split stays unknown. On a proxy, check which counters survive forwarding.
-- `latencyMs` measures a dispatched attempt including queue time. `requestLatencyMs`
-  also includes previous attempts and backoff. Summary latency covers the run.
+- `latencyMs` measures a dispatched attempt including scheduler queue time
+  (`queueMs`). `requestLatencyMs` also includes previous attempts, retry backoff
+  and local circuit cooldowns. Summary latency covers the run.
   Output speed uses elapsed service time excluding the queue, including prompt
   processing. These requests do not stream tokens. `ttftMs` requires a provider
   to return `ttft_ms` or `time_to_first_token_ms` in the response or usage.

@@ -1,7 +1,7 @@
 // Container entry point: review the mounted pull request and write the findings file.
 import { createHash } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { mkdir, readFile, readlink, realpath, rename, writeFile } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 import { describeSettings, loadConfig, type Config } from "./config.ts";
 import { claudeCodeChat, claudeCodeProblem, claudeLoginProblem } from "./claude-code.ts";
 import { csvPath, Inference, type ReviewResult } from "./inference.ts";
@@ -34,6 +34,23 @@ async function saveInference(): Promise<void> {
   catch { log("could not write the inference report"); }
 }
 
+// Outputs may be new files in directories that have yet to be created. Resolve
+// their existing ancestors and follow any file symlink with a missing target.
+async function canonicalOutput(path: string, links = 0): Promise<string> {
+  try { return await realpath(path); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT" || dirname(path) === path) throw error;
+  }
+  const parent = await canonicalOutput(dirname(path), links);
+  const target = await readlink(path).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+    return null;
+  });
+  if (!target) return join(parent, basename(path));
+  if (links >= 40) throw new Error("Too many symbolic links in review output path");
+  return canonicalOutput(resolve(parent, target), links + 1);
+}
+
 try {
   config = loadConfig(process.env);
   fallbacks = apiFallbacks(process.env.REV_ENGINE_API_FALLBACKS);
@@ -50,7 +67,9 @@ try {
     const path = process.env.RB_INFERENCE_OUT?.trim() || join(dirname(config.outPath), "inference.json");
     const outputs = [config.outPath, config.detailsOutPath, config.transcriptOutPath, config.contextOutPath,
       config.recheckOutPath, config.fitOutPath, config.mergeVerdictOutPath, join(dirname(config.outPath), "swarm.json")];
-    if (outputs.some((other) => other && [resolve(path), resolve(csvPath(path))].includes(resolve(other)))) {
+    const reports = await Promise.all([canonicalOutput(path), canonicalOutput(csvPath(path))]);
+    const destinations = await Promise.all(outputs.filter((out) => out !== null).map((out) => canonicalOutput(out)));
+    if (destinations.some((other) => reports.includes(other))) {
       throw new Error("RB_INFERENCE_OUT and its CSV file must be separate from other review outputs");
     }
     reportPath = path;

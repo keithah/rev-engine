@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -158,10 +158,41 @@ test("a login check that crashed fails the first attempt for a retry, and a repe
   assert.deepEqual(JSON.parse(readFileSync(env.RB_OUT!, "utf8")).findings, []);
 });
 
+test("inference JSON and CSV cannot overwrite review outputs through aliased directories", async (t) => {
+  const { dir, env } = signedOut(t);
+  symlinkSync(dir, join(dir, "alias"), "dir");
+  // The output directory and the individual files do not exist yet.
+  const report = join(dir, "alias", "out", "report.json");
+  for (const [key, file] of [["RB_OUT", "report.json"], ["RB_DETAILS_OUT", "report.csv"]] as const) {
+    const { code, stderr } = await run({ ...env, [key]: join(dir, "out", file), RB_INFERENCE_OUT: report });
+    assert.equal(code, 2, stderr);
+    assert.match(stderr, /RB_INFERENCE_OUT and its CSV file must be separate/);
+    assert.doesNotMatch(stderr, /reviewing/);
+  }
+  assert.ok(!existsSync(join(dir, "out")));
+});
+
+test("a review output symlink cannot point to the inference report even before it exists", async (t) => {
+  const { dir, env } = signedOut(t);
+  const report = join(dir, "report.json");
+  const details = join(dir, "details.json");
+  symlinkSync("report.json", details);
+  for (const existing of [false, true]) {
+    if (existing) writeFileSync(report, "previous report");
+    const { code, stderr } = await run({ ...env, RB_DETAILS_OUT: details, RB_INFERENCE_OUT: report });
+    assert.equal(code, 2, stderr);
+    assert.match(stderr, /RB_INFERENCE_OUT and its CSV file must be separate/);
+    assert.doesNotMatch(stderr, /reviewing/);
+  }
+  assert.equal(readFileSync(report, "utf8"), "previous report");
+});
+
 test("the entry point saves failed Claude and successful fallback attempts together without changing findings usage", async (t) => {
   const { dir, env } = signedOut(t);
   const { url } = await fallbackServer(t);
-  const report = join(dir, "private", "inference.json");
+  // Different files under the same aliased directory are valid.
+  symlinkSync(dir, join(dir, "alias"), "dir");
+  const report = join(dir, "alias", "out", "inference.json");
   const { code, stderr } = await run({
     ...env, FAKE_SIGNED_IN: "1", RB_CONFIG_FALLBACK: "vendor/fallback", FALLBACK_API_KEY: "synthetic",
     RB_FALLBACK_BASE_URL: url, RB_INFERENCE_OUT: report,
@@ -175,7 +206,7 @@ test("the entry point saves failed Claude and successful fallback attempts toget
   assert.equal(written.fallback.attempts, 1);
   assert.equal(written.byProvider["claude-code"].wasted, 1);
   assert.equal(JSON.parse(readFileSync(env.RB_OUT!, "utf8")).usage.prompt_tokens, 10);
-  const csv = readFileSync(join(dir, "private", "inference.csv"), "utf8");
+  const csv = readFileSync(join(dir, "out", "inference.csv"), "utf8");
   assert.doesNotMatch(raw + csv + stderr, /synthetic|export const a/);
   assert.match(stderr, /inference: 2 attempts/);
 });

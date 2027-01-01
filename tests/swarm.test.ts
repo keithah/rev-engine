@@ -550,3 +550,57 @@ test("reads which lines of which files a prompt showed", () => {
   assert.deepEqual(sawLines(seen, "test/b.test.ts", 40, 40), ["test"]);
   assert.deepEqual(sawLines(seen, "src/c.ts", 10, 14), ["mention"]);
 });
+
+test("a balanced swarm unions the chunk windows and overlapping findings in each independent vote", async () => {
+  const { config } = await swarmFixture();
+  const env = {
+    RB_CONFIG_PROFILE: "balanced", RB_CONFIG_SWARM_TARGET: "60", RB_CONFIG_SWARM_CONTEXT: "rich",
+    RB_CONFIG_SWARM_MERGE: "off", RB_CONFIG_SWARM_TASKS: "logic",
+  };
+  const saved = new Map(Object.keys(env).map((key) => [key, process.env[key]]));
+  const reviewerPrompts: string[] = [];
+  const verifierPrompts: string[] = [];
+  const finding = { file: "src/pool.ts", severity: "medium", kind: "defect", confidence: 0.9 };
+  const findings = [
+    { ...finding, start_line: 2, end_line: 2, title: "Retries ignored", detail: "The new argument never reaches the retry loop." },
+    { ...finding, start_line: 3, end_line: 3, title: "Fixed timeout", detail: "MAX_WAIT overrides the caller's deadline." },
+  ];
+  const checked = [
+    "src/pool.ts:2 acquire takes timeout and retries",
+    "src/pool.ts:3 MAX_WAIT has no condition",
+    "src/pool.ts:2 negative retries reach the same code",
+    "src/pool.ts:3 retries are never used",
+    "src/pool.ts:3 no parallel assignment near MAX_WAIT",
+    "src/pool.ts:2 acquire has no early returns",
+    "src/pool.ts:2 zero retries does not alter the result",
+    "src/pool.ts:3 MAX_WAIT is local and immutable",
+    "src/pool.ts:3 MAX_WAIT conflicts with the requested timeout",
+  ];
+  const chat: Chat = async (request) => {
+    const name = request.tools.at(-1)!.function.name;
+    const voting = name === "submit_verdicts";
+    const prompt = String(request.messages[1]!.content);
+    (voting ? verifierPrompts : reviewerPrompts).push(prompt);
+    const verdicts = ["f1", "f2"].map((id) => ({ id, verdict: "confirmed", reason: "seen", duplicate_of: null }));
+    const args = voting ? { verdicts } : { findings: reviewerPrompts.length === 1 ? findings : [], checked };
+    return { role: "assistant", tool_calls: [{ id: "1", type: "function", function: { name, arguments: JSON.stringify(args) } }] };
+  };
+  Object.assign(process.env, env);
+  try {
+    const result = await swarmReview(config, chat, () => {});
+    assert.equal(result.findings.length, 2);
+  } finally {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+  assert.ok(reviewerPrompts.length > 0);
+  assert.equal(reviewerPrompts[0]!.split("\n21: context").length - 1, 1);
+  assert.equal(verifierPrompts.length, 3);
+  for (const prompt of verifierPrompts) {
+    assert.match(prompt, /finding f1 1-17, finding f2 1-18/);
+    assert.equal(prompt.split("\n2:   function acquire").length - 1, 1);
+    assert.ok(prompt.includes("\n18: context"));
+  }
+});

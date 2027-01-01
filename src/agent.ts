@@ -4,6 +4,7 @@
 // Using a tool for the final answer works with any model that can call tools,
 // and the arguments are checked as JSON before the loop accepts them.
 import { MIN_FALLBACK_MS, claudeCodeSettings, runClaudeCode } from "./claude-code.ts";
+import { EvidenceIndex, evidenceEnabled } from "./evidence.ts";
 import { ModelError, type Chat, type ChatMessage } from "./llm.ts";
 import { readTools, type ToolDefinition, type Workspace } from "./tools.ts";
 
@@ -30,6 +31,8 @@ export interface AgentOptions {
   system: string;
   prompt: string;
   workspace: Workspace;
+  /** Complete source windows actually included in this prompt, before any tool reads. */
+  evidence?: EvidenceIndex | undefined;
   submit: ToolDefinition;
   /** Epoch milliseconds by which the submission must be in. */
   deadline: number;
@@ -159,6 +162,10 @@ async function loop(options: AgentOptions, held: Held): Promise<Record<string, u
   const started = Date.now();
   const submitName = submit.function.name;
   const tools = [...readTools, submit];
+  const index = options.evidence ?? (evidenceEnabled()
+    ? new EvidenceIndex({ nwo: workspace.repoDir, base: workspace.base, head: process.env.RB_HEAD ?? "working-tree" })
+    : undefined);
+  const evidence = index?.conversation();
   const messages: ChatMessage[] = [
     { role: "system", content: options.system },
     { role: "user", content: options.prompt },
@@ -239,7 +246,7 @@ async function loop(options: AgentOptions, held: Held): Promise<Record<string, u
     }
 
     for (const call of calls) {
-      push({ role: "tool", tool_call_id: call.id, content: await workspace.call(call.function.name, call.function.arguments) });
+      push({ role: "tool", tool_call_id: call.id, content: await workspace.call(call.function.name, call.function.arguments, evidence) });
     }
   }
   throw new Error(`${model} did not submit within ${maxTurns} turns`);

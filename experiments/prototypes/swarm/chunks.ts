@@ -2,6 +2,7 @@
 // context a chunk's agents start with, so a cheap model spends few turns finding it.
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import type { EvidenceIndex } from "../../../src/evidence.ts";
 import { GENERATED } from "../../../src/review.ts";
 
 const execFileAsync = promisify(execFile);
@@ -221,7 +222,7 @@ export function numbered(text: string, first: number, last: number): string {
 }
 
 /** What a chunk's agents see: its hunks, the file around each unit, and where its names are used. */
-export async function chunkContext(chunk: Chunk, headFile: (path: string) => Promise<string | null>, mentions: Map<string, Mention[]>): Promise<string> {
+export async function chunkContext(chunk: Chunk, headFile: (path: string) => Promise<string | null>, mentions: Map<string, Mention[]>, evidence?: EvidenceIndex): Promise<string> {
   const parts: string[] = [];
   let windowLines = MAX_CHUNK_WINDOW_LINES;
   for (const unit of chunk.units) {
@@ -233,15 +234,25 @@ export async function chunkContext(chunk: Chunk, headFile: (path: string) => Pro
       continue;
     }
     const text = await headFile(unit.path);
-    const window = text === null ? "(the file cannot be shown; read it with read_file)" : numbered(text, first, last);
     windowLines -= last - first + 1;
+    if (evidence && text !== null) {
+      // Diff lines have their own meaning, including removals. Keep every hunk verbatim.
+      evidence.add("head", unit.path, text, first, last, "changed");
+      parts.push(hunks);
+      continue;
+    }
+    const window = text === null ? "(the file cannot be shown; read it with read_file)" : numbered(text, first, last);
     parts.push(`${hunks}\n\n<file_after_change path="${unit.path}" lines="${first}-${last}">\n${window}\n</file_after_change>`);
   }
   const inChunk = (mention: Mention): boolean => chunk.units.some((unit) =>
     unit.path === mention.path && unit.hunks.some((hunk) => mention.line >= hunk.start && mention.line <= hunk.end));
   const listed = chunkSymbols(chunk).map((name) => {
     const others = (mentions.get(name) ?? []).filter((mention) => !inChunk(mention));
-    const rows = others.map((mention) => `  ${mention.path}:${mention.line}: ${mention.text}`).join("\n");
+    const rows = others.map(({ path, line, text }) => {
+      if (!evidence) return `  ${path}:${line}: ${text}`;
+      evidence.mention(path, line, text, name);
+      return `  ${path}:${line}`;
+    }).join("\n");
     return `- ${name}\n${rows || "  (no other mentions found)"}`;
   });
   if (listed.length) parts.push(`Mentions of names this chunk touches, found by a whole-word search of the checkout after the change. Lists stop at ${MAX_MENTIONS_PER_SYMBOL} mentions; search for more when you need them.\n${listed.join("\n")}`);

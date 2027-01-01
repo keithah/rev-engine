@@ -6,6 +6,7 @@
 import { execFile } from "node:child_process";
 import { basename, extname } from "node:path";
 import { promisify } from "node:util";
+import type { EvidenceIndex } from "../../../src/evidence.ts";
 import { GENERATED } from "../../../src/review.ts";
 import { chunkSymbols, DEFINITION, NOT_NAMES, numbered, type Chunk, type Mention } from "./chunks.ts";
 
@@ -87,8 +88,9 @@ export function testFilesFor(paths: string[], allFiles: string[]): string[] {
     && stems.some((stem) => basename(file).toLowerCase().includes(stem))).slice(0, 6);
 }
 
-/** Numbered windows of a file around the given lines, with overlapping windows merged, up to a budget of lines. */
-function windows(text: string, lines: number[], radius: number, budget: { left: number }): string[] {
+/** Use the same source selection and budgets with and without the evidence index. */
+function windows(text: string, lines: number[], radius: number, budget: { left: number },
+  path: string, reason: string, evidence?: EvidenceIndex, revision: "head" | "base" = "head"): string {
   const total = text.split("\n").length;
   const ranges: Array<[number, number]> = [];
   for (const line of [...new Set(lines)].sort((a, b) => a - b)) {
@@ -102,10 +104,11 @@ function windows(text: string, lines: number[], radius: number, budget: { left: 
   for (const [from, to] of ranges) {
     if (budget.left <= 0) break;
     const end = Math.min(to, from + budget.left - 1);
-    shown.push(numbered(text, from, end));
+    if (evidence) evidence.add(revision, path, text, from, end, reason);
+    else shown.push(numbered(text, from, end));
     budget.left -= end - from + 1;
   }
-  return shown;
+  return shown.join("\n...\n");
 }
 
 export interface RichSources {
@@ -117,7 +120,7 @@ export interface RichSources {
 }
 
 /** The extra context for one chunk, as prompt sections. Empty when there is nothing to add. */
-export async function richContext(chunk: Chunk, sources: RichSources): Promise<string> {
+export async function richContext(chunk: Chunk, sources: RichSources, evidence?: EvidenceIndex): Promise<string> {
   const parts: string[] = [];
   const inChunk = (mention: Mention): boolean => chunk.units.some((unit) =>
     unit.path === mention.path && unit.hunks.some((hunk) => mention.line >= hunk.start && mention.line <= hunk.end));
@@ -136,7 +139,8 @@ export async function richContext(chunk: Chunk, sources: RichSources): Promise<s
     if (mentionBudget.left <= 0) break;
     const text = await sources.headFile(path);
     if (text === null) continue;
-    mentionParts.push(`<code path="${path}">\n${windows(text, lines, MENTION_RADIUS, mentionBudget).join("\n...\n")}\n</code>`);
+    const body = windows(text, lines, MENTION_RADIUS, mentionBudget, path, "caller", evidence);
+    if (!evidence) mentionParts.push(`<code path="${path}">\n${body}\n</code>`);
   }
   if (mentionParts.length) parts.push(`The code around each place a name this chunk changes is used, after the change:\n\n${mentionParts.join("\n\n")}`);
 
@@ -149,7 +153,8 @@ export async function richContext(chunk: Chunk, sources: RichSources): Promise<s
       const text = await sources.headFile(definition.path);
       if (text === null) continue;
       const end = Math.min(definition.line + DEFINITION_LINES - 1, definition.line + definitionBudget.left - 1);
-      definitionParts.push(`<definition name="${name}" path="${definition.path}">\n${numbered(text, definition.line, end)}\n</definition>`);
+      if (evidence) evidence.add("head", definition.path, text, definition.line, end, `definition ${name}`);
+      else definitionParts.push(`<definition name="${name}" path="${definition.path}">\n${numbered(text, definition.line, end)}\n</definition>`);
       definitionBudget.left -= end - definition.line + 1;
     }
   }
@@ -165,7 +170,9 @@ export async function richContext(chunk: Chunk, sources: RichSources): Promise<s
     const text = await sources.headFile(file);
     if (text === null) continue;
     const lines = text.split("\n").flatMap((line, index) => words.some((word) => line.includes(word)) ? [index + 1] : []);
-    if (lines.length) testParts.push(`<test path="${file}">\n${windows(text, lines, TEST_RADIUS, testBudget).join("\n...\n")}\n</test>`);
+    if (!lines.length) continue;
+    const body = windows(text, lines, TEST_RADIUS, testBudget, file, "test", evidence);
+    if (!evidence) testParts.push(`<test path="${file}">\n${body}\n</test>`);
   }
   if (testParts.length) parts.push(`Tests that look like they cover the changed files, around the lines that mention them:\n\n${testParts.join("\n\n")}`);
 
@@ -179,7 +186,8 @@ export async function richContext(chunk: Chunk, sources: RichSources): Promise<s
     if (!oldStarts.length) continue;
     const text = await sources.baseFile(unit.path);
     if (text === null) continue;
-    baseParts.push(`<before path="${unit.path}">\n${windows(text, oldStarts, BASE_WINDOW, baseBudget).join("\n...\n")}\n</before>`);
+    const body = windows(text, oldStarts, BASE_WINDOW, baseBudget, unit.path, "before", evidence, "base");
+    if (!evidence) baseParts.push(`<before path="${unit.path}">\n${body}\n</before>`);
   }
   if (baseParts.length) parts.push(`The same places before the change, at the base revision:\n\n${baseParts.join("\n\n")}`);
   return parts.join("\n\n");
@@ -205,6 +213,7 @@ export async function findingEvidence(
   findings: Array<{ id: string; file: string; startLine: number; endLine: number; title: string; detail: string }>,
   mentions: Map<string, Mention[]>,
   headFile: (path: string) => Promise<string | null>,
+  evidence?: EvidenceIndex,
 ): Promise<string> {
   const parts: string[] = [];
   for (const finding of findings) {
@@ -217,7 +226,8 @@ export async function findingEvidence(
         if (budget.left <= 0) break;
         const text = await headFile(path);
         if (text === null) continue;
-        parts.push(`<uses finding="${finding.id}" name="${name}" path="${path}">\n${windows(text, lines, EVIDENCE_RADIUS, budget).join("\n...\n")}\n</uses>`);
+        const body = windows(text, lines, EVIDENCE_RADIUS, budget, path, `uses ${name} for ${finding.id}`, evidence);
+        if (!evidence) parts.push(`<uses finding="${finding.id}" name="${name}" path="${path}">\n${body}\n</uses>`);
       }
     }
   }

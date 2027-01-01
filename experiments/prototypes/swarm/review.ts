@@ -25,6 +25,7 @@
 import { writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { runAgent, type SecondLook } from "../../../src/agent.ts";
+import { EvidenceIndex, evidenceEnabled } from "../../../src/evidence.ts";
 import type { Config } from "../../../src/config.ts";
 import { applyVerdicts, dedupe, normalizeCandidates, parseDiff, parseVerdicts, repeatsDecided, toOutput, type Candidate, type Verdict } from "../../../src/findings.ts";
 import type { Chat } from "../../../src/llm.ts";
@@ -401,7 +402,7 @@ async function swarm(config: Config, baseChat: Chat, log: (message: string) => v
 
   const chunkTasks = CHUNK_TASKS.filter((task) => settings.tasks.includes(task.name));
   const globalTasks = GLOBAL_TASKS.filter((task) => settings.tasks.includes(task.name));
-  const jobs: Array<{ caller: string; tasks: SwarmTask[]; prompt: (fast: boolean) => Promise<string>; turns: (fast: boolean) => number }> = [];
+  const jobs: Array<{ caller: string; tasks: SwarmTask[]; prompt: (fast: boolean) => Promise<string>; turns: (fast: boolean) => number; evidence?: EvidenceIndex | undefined }> = [];
   for (const piece of chunks) {
     const where = describeChunk(piece);
     log(`chunk ${piece.id}: ${where}`);
@@ -411,13 +412,15 @@ async function swarm(config: Config, baseChat: Chat, log: (message: string) => v
       units: piece.units.map((unit) => ({ path: unit.path, hunks: unit.hunks.map((hunk): [number, number] => [hunk.start, hunk.end]) })),
       mentions: Object.fromEntries(symbols.map((name) => [name, mentions.get(name)?.length ?? 0])),
     });
-    const context = rich
-      ? Promise.all([chunkContext(piece, headFile, mentions), richContext(piece, rich)]).then((parts) => parts.filter(Boolean).join("\n\n"))
-      : chunkContext(piece, headFile, mentions);
+    const evidence = evidenceEnabled() ? new EvidenceIndex(config) : undefined;
+    const context = Promise.all([
+      chunkContext(piece, headFile, mentions, evidence),
+      rich && richContext(piece, rich, evidence),
+    ]).then((parts) => [...parts, evidence?.render()].filter(Boolean).join("\n\n"));
     const groups = settings.split === "task" ? chunkTasks.map((task) => [task]) : chunkTasks.length ? [chunkTasks] : [];
     for (const tasks of groups) {
       const turns = (fast: boolean) => Math.min(config.maxTurns, fast ? fastPace(fastSeconds).chunkTurns : NORMAL_PACE.chunkTurns * tasks.length);
-      jobs.push({ caller: `${piece.id}/${tasks.length > 1 ? "all" : tasks[0]!.name}`, tasks, turns, prompt: async (fast) => chunkPrompt(shared, tasks, turns(fast), where, await context, fast ? fastSeconds : 0) });
+      jobs.push({ caller: `${piece.id}/${tasks.length > 1 ? "all" : tasks[0]!.name}`, tasks, turns, evidence, prompt: async (fast) => chunkPrompt(shared, tasks, turns(fast), where, await context, fast ? fastSeconds : 0) });
     }
   }
   for (const task of globalTasks) {
@@ -450,6 +453,7 @@ async function swarm(config: Config, baseChat: Chat, log: (message: string) => v
           const seatWorkspace = new Workspace(config.repoDir, config.diffPath, config.base);
           context.readers.push({ caller, reads: seatWorkspace.reads });
           const submission = await runAgent({
+            evidence: job.evidence,
             chat, model, system: SWARM_SYSTEM, prompt, workspace: seatWorkspace, submit: fast ? submitFastReview : submitSwarmReview,
             deadline, maxTurns: job.turns(fast), log, caller, attemptTimeoutMs: agentPace.callTimeoutMs,
             ...(agentPace.wrapUpMs === null ? {} : { wrapUpMs: agentPace.wrapUpMs }),
@@ -540,15 +544,20 @@ async function swarm(config: Config, baseChat: Chat, log: (message: string) => v
     const prompts = await Promise.all(groups.map(async (group) => {
       const base = verifierPrompt(pr, changed, diff, group, decisions);
       if (pace.verifyTurns > 1) return base;
+      const index = evidenceEnabled() ? new EvidenceIndex(config) : undefined;
       const snippets = await Promise.all(group.map(async (candidate) => {
         const text = await headFile(candidate.file);
         if (text === null) return null;
         const first = Math.max(1, candidate.startLine - SNIPPET_LINES);
         const last = candidate.endLine + SNIPPET_LINES;
+        if (index) {
+          index.add("head", candidate.file, text, first, last, `finding ${candidate.id}`);
+          return null;
+        }
         return { id: candidate.id, file: candidate.file, first, last, text: numbered(text, first, last) };
       }));
-      const evidence = evidenceMentions ? await findingEvidence(group, evidenceMentions, headFile) : "";
-      return [base, snippetsSection(snippets.filter((snippet) => snippet !== null)), ...(evidence ? [evidence] : [])].join("\n\n");
+      const evidence = evidenceMentions ? await findingEvidence(group, evidenceMentions, headFile, index) : "";
+      return [base, snippetsSection(snippets.filter((snippet) => snippet !== null), index?.render() ?? evidence)].join("\n\n");
     }));
     type Ballot = { voter: string; verdicts: Verdict[]; reasons: Map<string, string> };
     const ballots = await Promise.all(groups.map((group, batch) => Promise.all(

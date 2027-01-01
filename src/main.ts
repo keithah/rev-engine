@@ -1,9 +1,10 @@
 // Container entry point: review the mounted pull request and write the findings file.
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { describeSettings, loadConfig, type Config } from "./config.ts";
 import { claudeCodeChat, claudeCodeProblem, claudeLoginProblem } from "./claude-code.ts";
-import { createChat, emptyUsage, formatCost, roundedCost, type Chat, type ChatMessage, type Usage } from "./llm.ts";
+import { csvPath, Inference, type ReviewResult } from "./inference.ts";
+import { apiFallbacks, createChat, emptyUsage, formatCost, roundedCost, type Chat, type ChatMessage, type Usage } from "./llm.ts";
 import type { OutputFinding } from "./findings.ts";
 import { naiveReview } from "./naive.ts";
 import { loadPullRequest, review } from "./review.ts";
@@ -12,14 +13,47 @@ import { Workspace } from "./tools.ts";
 
 const log = (message: string): void => console.error(`agent: ${message}`);
 
+const optimized = Boolean(process.env.RB_CONFIG_PROFILE?.trim());
 let config: Config;
+let inference: Inference | undefined;
+let reportPath: string | undefined;
+let fallbacks: ReturnType<typeof apiFallbacks> = [];
+const result: ReviewResult = { succeeded: false, coverage: null, confirmedFindings: null };
+
+function coverage(value: unknown): ReviewResult["coverage"] {
+  const counts = (value as { coverage?: { completed: number; planned: number } } | null)?.coverage;
+  if (!counts || !Number.isSafeInteger(counts.completed) || !Number.isSafeInteger(counts.planned)
+    || counts.completed < 0 || counts.completed > counts.planned) return null;
+  return { completed: counts.completed, planned: counts.planned };
+}
+
+async function saveInference(): Promise<void> {
+  if (!inference || !reportPath) return;
+  try { log(await inference.write(reportPath, result)); }
+  catch { log("could not write the inference report"); }
+}
+
 try {
   config = loadConfig(process.env);
+  fallbacks = apiFallbacks(process.env.REV_ENGINE_API_FALLBACKS);
+  delete process.env.REV_ENGINE_API_FALLBACKS; // never pass these credentials to child processes
+  if (fallbacks.length && config.endpoint?.api !== "chat") throw new Error("REV_ENGINE_API_FALLBACKS requires a chat completions endpoint");
+  if (optimized || process.env.RB_INFERENCE_OUT?.trim() || process.env.RB_CONFIG_PRICING?.trim() || fallbacks.length) {
+    const path = process.env.RB_INFERENCE_OUT?.trim() || join(dirname(config.outPath), "inference.json");
+    const outputs = [config.outPath, config.detailsOutPath, config.transcriptOutPath, config.contextOutPath,
+      config.recheckOutPath, config.fitOutPath, config.mergeVerdictOutPath, join(dirname(config.outPath), "swarm.json")];
+    if (outputs.some((other) => other && [resolve(path), resolve(csvPath(path))].includes(resolve(other)))) {
+      throw new Error("RB_INFERENCE_OUT and its CSV file must be separate from other review outputs");
+    }
+    reportPath = path;
+    inference = new Inference(process.env.RB_CONFIG_PRICING);
+  }
 } catch (error) {
   log(error instanceof Error ? error.message : String(error));
   process.exit(2);
 }
 
+const tracking = { ...(inference ? { inference } : {}), optimized };
 const started = Date.now();
 const usage = emptyUsage();
 const usageByCaller = new Map<string, Usage>();
@@ -39,10 +73,11 @@ if (!problem && config.claudeLogin === "cli") {
 if (config.engine === "claude-code" && !problem) log(config.claudeLogin === "cli" ? "claude-code: signed in with the claude CLI login" : `claude-code: using ${config.claudeLogin === "token" ? "CLAUDE_CODE_OAUTH_TOKEN" : "ANTHROPIC_API_KEY"}`);
 if (problem && !config.fallback) {
   log(problem);
+  await saveInference();
   // As for a failed review: the first attempt fails for a retry, and a repeat writes an empty list,
   // because one pull request that never succeeds fails the whole run.
   if (!retry) process.exit(2);
-  if (config.attempt < 2) process.exit(1);
+  if (config.attempt < 2 || (optimized && config.swarm)) process.exit(1);
   log(`attempt ${config.attempt} also could not check the claude login; writing an empty findings list`);
   await write([]);
   process.exit(0);
@@ -111,7 +146,7 @@ try {
     : send;
   // Claude's effort levels are not the chat API's, so the fallback uses the endpoint's default.
   const fallbackChat = config.fallback
-    ? kept(createChat({ ...config.fallback, effort: null, usage, usageByCaller }))
+    ? kept(createChat({ ...config.fallback, ...tracking, fallback: true, effort: null, usage, usageByCaller }))
     : null;
   let chat: Chat;
   if (problem && fallbackChat) {
@@ -121,14 +156,14 @@ try {
   } else if (config.engine === "claude-code") {
     // Its chat is not wrapped: runAgent tells the engine by a mark on the chat itself, and never calls it.
     chat = claudeCodeChat({
-      effort: config.effort, usage, usageByCaller,
+      effort: config.effort, usage, usageByCaller, ...(inference ? { inference } : {}),
       ...(config.transcriptOutPath ? { transcript: keep } : {}),
       // A pass that falls back is named apart from claude's, so the transcript keeps claude's conversation
       // and the usage lines show what each provider was sent.
       ...(fallbackChat ? { fallback: { chat: ({ effort: _effort, ...request }) => fallbackChat({ ...request, caller: `${request.caller ?? request.model} fallback` }), model: config.fallback!.model } } : {}),
     }, log);
   } else {
-    chat = kept(createChat({ ...config.endpoint!, effort: config.effort, usage, usageByCaller }));
+    chat = kept(createChat({ ...config.endpoint!, ...tracking, fallbacks, effort: config.effort, usage, usageByCaller }));
   }
   // The swarm is a prototype kept outside src, so it is loaded only when it is turned on.
   const swarmReview = config.swarm ? (await import("../experiments/prototypes/swarm/review.ts")).swarmReview : null;
@@ -143,7 +178,13 @@ try {
       deadline: started + config.budgetMs * 0.92, maxTurns: config.maxTurns, log,
     });
   })() : null;
-  const [outcome, checks] = await Promise.all([(swarmReview ?? (config.naive ? naiveReview : review))(config, chat, log), fixChecks]);
+  // A failed recheck must not discard attempts still running in the review, or vice versa.
+  const [reviewed, checked] = await Promise.allSettled([(swarmReview ?? (config.naive ? naiveReview : review))(config, chat, log), fixChecks]);
+  if (reviewed.status === "rejected") throw reviewed.reason;
+  const outcome = reviewed.value;
+  result.coverage = coverage(outcome);
+  if (checked.status === "rejected") throw checked.reason;
+  const checks = checked.value;
   if (recheck && checks) await writeFile(config.recheckOutPath, `${JSON.stringify({ base: recheck.base, head: recheck.head, checks: checks.checks, scope: checks.scope }, null, 2)}\n`);
   await write(outcome.findings);
   if (config.detailsOutPath) {
@@ -167,14 +208,21 @@ try {
     await writeFile(config.contextOutPath, `${JSON.stringify(context)}\n`);
   }
   await writeTranscripts();
+  result.succeeded = true;
+  result.confirmedFindings = outcome.checks?.filter((check) => check && check.confirmed * 2 > check.cast).length ?? null;
   logUsageByCaller();
   log(`${outcome.findings.length} finding(s) written (${outcome.proposed} proposed, ${outcome.verified ? "verified" : "not verified"}); ${usage.calls} model call(s), ${formatCost(usage.costUsd, 4)}, ${Math.round((Date.now() - started) / 1000)}s`);
 } catch (error) {
+  result.coverage ??= coverage(error);
   log(`failed: ${error instanceof Error ? error.message : String(error)}`);
   logUsageByCaller();
-  // The first failure exits non-zero so the benchmark retries. A repeat failure
-  // writes an empty list, because one pull request that never succeeds fails the whole run.
-  if (config.attempt < 2) process.exit(1);
-  log(`attempt ${config.attempt} also produced no review; writing an empty findings list`);
-  await write([]);
+  // Keep the benchmark's repeat-failure escape hatch for legacy runs. An optimized
+  // swarm with incomplete coverage must fail even when the caller retries it.
+  if (config.attempt < 2 || (optimized && config.swarm)) process.exitCode = 1;
+  else {
+    log(`attempt ${config.attempt} also produced no review; writing an empty findings list`);
+    await write([]);
+  }
+} finally {
+  await saveInference();
 }

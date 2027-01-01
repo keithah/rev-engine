@@ -18,6 +18,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MAX_CONTEXT_CHARS, WRAP_UP_MS, label, type AgentOptions } from "./agent.ts";
 import { addCosts, emptyUsage, formatCost, type Chat, type ChatMessage, type ChatRequest, type Usage } from "./llm.ts";
+import { normalizeUsage, phaseOf, type Inference } from "./inference.ts";
 import { NOT_INSTALLED } from "./claude-cli.ts";
 import { readTools, type ToolDefinition } from "./tools.ts";
 
@@ -36,6 +37,7 @@ export interface ClaudeCodeSettings {
   effort: string | null;
   /** Totals for the run, and for each caller, that every claude call is added to. */
   usage?: Usage;
+  inference?: Inference;
   usageByCaller?: Map<string, Usage>;
   /** Given each pass's conversation when the pass starts. The list grows as the pass runs. */
   transcript?: (caller: string, model: string, messages: ChatMessage[]) => void;
@@ -60,7 +62,7 @@ export function claudeCodeChat(settings: ClaudeCodeSettings, log: (message: stri
     } catch (error) {
       // The fallback gets only the time the call had left, so falling back never overruns it.
       const timeoutMs = request.timeoutMs - (Date.now() - started);
-      if (!settings.fallback || timeoutMs < MIN_FALLBACK_MS) throw error;
+      if (request.signal?.aborted || !settings.fallback || timeoutMs < MIN_FALLBACK_MS) throw error;
       log(`${request.caller ?? request.model}: claude failed (${error instanceof Error ? error.message : String(error)}); falling back to ${settings.fallback.model}`);
       return settings.fallback.chat({ ...request, model: settings.fallback.model, timeoutMs });
     }
@@ -246,6 +248,7 @@ interface Run {
 
 interface RunOptions {
   cwd: string;
+  signal?: AbortSignal;
   /** The run is stopped after this long. */
   timeoutMs: number;
   /** A claude that has not exited this long after it was stopped is killed. */
@@ -257,7 +260,8 @@ interface RunOptions {
 /** Runs claude with the prompt on its standard input, reading its events as they are printed. */
 function runClaude(command: string, args: string[], prompt: string, options: RunOptions): Promise<Run> {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { cwd: options.cwd, stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" } });
+    const { REV_ENGINE_API_FALLBACKS: _private, ...env } = process.env;
+    const child = spawn(command, args, { cwd: options.cwd, stdio: ["pipe", "pipe", "pipe"], env: { ...env, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" } });
     const events: StreamEvent[] = [];
     /** The end of the output so far, when it is not a whole line yet. */
     let unread = "";
@@ -273,6 +277,7 @@ function runClaude(command: string, args: string[], prompt: string, options: Run
       child.kill("SIGTERM");
       kill = setTimeout(() => child.kill("SIGKILL"), options.graceMs);
     };
+    options.signal?.addEventListener("abort", stop, { once: true });
     const read = (line: string): void => {
       if (!line.trim()) return;
       let event: unknown = null;
@@ -296,12 +301,13 @@ function runClaude(command: string, args: string[], prompt: string, options: Run
       unread = lines.pop()!;
       for (const line of lines) read(line);
     });
-    child.stderr.on("data", (chunk: string) => (stderr += chunk));
+    child.stderr.on("data", (chunk: string) => { if (stderr.length < 4096) stderr += chunk; });
     // A claude that exits early closes the pipe. Its exit is reported below.
     child.stdin.on("error", () => {});
     child.stdin.end(prompt);
     const timer = setTimeout(stop, Math.max(options.timeoutMs, 0));
     const settle = (): void => {
+      options.signal?.removeEventListener("abort", stop);
       clearTimeout(timer);
       clearTimeout(kill);
       clearTimeout(drain);
@@ -313,12 +319,12 @@ function runClaude(command: string, args: string[], prompt: string, options: Run
       const result = events.findLast((event) => event.type === "result") as Result | undefined;
       if (result) return resolve({ result, events });
       if (stopped) return resolve({ result: null, events });
-      const error = new Error(signal ? `claude was stopped by ${signal}` : `claude exited with code ${code}: ${(stderr || other).trim().slice(0, 300)}`);
+      const error = new Error(signal ? `claude was stopped by ${signal}` : `claude exited with code ${code}: ${failureKind(stderr || other)}`);
       resolve({ result: null, events, error, ...(signal ? { killedBy: signal } : {}) });
     };
     child.on("error", (error) => {
       settle();
-      reject((error as NodeJS.ErrnoException).code === "ENOENT" ? new Error(NOT_INSTALLED) : error);
+      reject((error as NodeJS.ErrnoException).code === "ENOENT" ? new Error(NOT_INSTALLED) : new Error("could not start claude"));
     });
     // A stopped run's output only feeds the transcript, so it is not waited for long once claude has exited.
     child.on("exit", (code, signal) => {
@@ -372,6 +378,48 @@ function record(settings: ClaudeCodeSettings, caller: string | undefined, run: R
   }
 }
 
+// Claude may echo the prompt or a credential in errors. Preserve only the categories
+// used to decide whether to resume a session or make another attempt.
+function failureKind(message: string): string {
+  if (/No conversation found with session ID/i.test(message)) return "No conversation found with session ID";
+  if (/invalid api key/i.test(message)) return "Invalid API key";
+  if (recoverable(message)) return /overload/i.test(message) ? "overloaded" : "temporary provider failure";
+  return "no result";
+}
+
+/** One row per CLI invocation. Final totals replace streamed partial usage. The CLI's
+ * list-price estimate is distinct from a bill, particularly with subscription login. */
+async function trackedRun(
+  settings: ClaudeCodeSettings, request: Pick<ChatRequest, "caller" | "model" | "hedged" | "signal">,
+  args: string[], prompt: string, options: RunOptions, secondLook = false,
+): Promise<Run> {
+  const { inference } = settings;
+  const { caller, model, signal } = request;
+  if (signal?.aborted) throw new DOMException("model request cancelled", "AbortError");
+  const id = inference?.request();
+  const started = Date.now();
+  let run: Run | undefined;
+  try {
+    run = await runClaude(settings.command ?? "claude", args, prompt, { ...options, ...(signal ? { signal } : {}) });
+    record(settings, caller, run);
+    if (signal?.aborted) throw new DOMException("model request cancelled", "AbortError");
+    return run;
+  } finally {
+    if (inference && id) {
+      const result = run?.result;
+      const usage = normalizeUsage(result?.usage ?? (run && observedUsage(run.events).usage), true);
+      const answered = result && !result.is_error && result.structured_output && typeof result.structured_output === "object" && !Array.isArray(result.structured_output);
+      inference.record({
+        request: id, attempt: 1, caller: caller ?? model, phase: secondLook ? "second look" : phaseOf(caller ?? ""),
+        provider: "claude-code", model, hedged: Boolean(request.hedged), fallback: false, queueMs: 0,
+      }, {
+        usage, elapsedMs: Date.now() - started, estimatedUsd: result?.total_cost_usd ?? null,
+        status: signal?.aborted ? "cancelled" : answered ? "success" : run && !result && !run.error ? "timeout" : "failed",
+      });
+    }
+  }
+}
+
 /** Setup failures cannot be repaired by asking the same model again. */
 function recoverable(message: string): boolean {
   return /overload|rate.?limit|temporar|timeout|timed out|ECONN|fetch failed|\b50[0234]\b|\b529\b/i.test(message)
@@ -382,7 +430,7 @@ function recoverable(message: string): boolean {
 function submissionOf(result: Result, who: string, submitName: string): Record<string, unknown> {
   const value = result.structured_output;
   if (result.is_error || !value || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error(`${who}: claude returned no ${submitName} output (${result.subtype ?? "error"}): ${String(result.result ?? "").slice(0, 300)}`);
+    throw new Error(`${who}: claude returned no ${submitName} output`);
   }
   return value as Record<string, unknown>;
 }
@@ -409,10 +457,9 @@ async function askClaudeCode(request: ChatRequest, settings: ClaudeCodeSettings)
       ...baseArgs(request.model, submit, request.effort ?? settings.effort),
       "--max-turns", String(ANSWER_TURNS), "--system-prompt", said("system") + sessionNote(submitName, false),
     ];
-    const run = await runClaude(settings.command ?? "claude", args, said("user"), { cwd, timeoutMs: request.timeoutMs - KILL_GRACE_MS, graceMs: KILL_GRACE_MS });
+    const run = await trackedRun(settings, request, args, said("user"), { cwd, timeoutMs: request.timeoutMs - KILL_GRACE_MS, graceMs: KILL_GRACE_MS });
     const { result, events } = run;
     transcribe(events, submitName, messages);
-    record(settings, request.caller, run);
     if (run.error) throw run.error;
     if (!result) throw new Error(`${who}: ran out of time before giving its ${submitName} answer`);
     const answer = JSON.stringify(submissionOf(result, who, submitName));
@@ -423,7 +470,8 @@ async function askClaudeCode(request: ChatRequest, settings: ClaudeCodeSettings)
 }
 
 function describeRun(result: Result): string {
-  return `${result.subtype ?? "done"} after ${result.num_turns ?? "?"} turn(s), ${formatCost(result.total_cost_usd ?? null, 4)} at API prices`;
+  const status = result.subtype === "error_max_turns" ? "error_max_turns" : result.is_error ? "error" : "done";
+  return `${status} after ${Number.isSafeInteger(result.num_turns) ? result.num_turns : "?"} turn(s), ${formatCost(result.total_cost_usd ?? null, 4)} at API prices`;
 }
 
 export async function runClaudeCode(options: AgentOptions, settings: ClaudeCodeSettings): Promise<Record<string, unknown>> {
@@ -457,17 +505,16 @@ export async function runClaudeCode(options: AgentOptions, settings: ClaudeCodeS
       if (turns <= 0 || timeoutMs <= 0) throw new Error(`${who}: no budget left for the answer`);
       messages.push({ role: "user", content: prompt });
       contextChars += prompt.length;
-      const run = await runClaude(settings.command ?? "claude", [...common, "--max-turns", String(turns), ...how], prompt, {
+      const run = await trackedRun(settings, options, [...common, "--max-turns", String(turns), ...how], prompt, {
         cwd, timeoutMs, graceMs,
         // Past the size limit an investigation is stopped and asked for its answer, which bounds the cost of every later turn.
         stopAt: (event) => {
           contextChars += eventChars(event);
           return investigating && contextChars > MAX_CONTEXT_CHARS;
         },
-      });
+      }, submissions.length > 0);
       const { result, events, error, killedBy } = run;
       transcribe(events, submitName, messages);
-      record(settings, options.caller, run);
       if (result) turnsLeft -= result.num_turns ?? turns;
       // A run that failed on its own printed everything it did, so it is charged the turns it was seen to take:
       // none for one that failed at once, such as a missing saved session or a bad login.

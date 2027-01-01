@@ -10,6 +10,7 @@ import { loadConfig } from "../src/config.ts";
 import { naiveReview } from "../src/naive.ts";
 import { claudeCodeChat, claudeCodeProblem, claudeCodeSettings, claudeLoginProblem, claudeModel, serveTools } from "../src/claude-code.ts";
 import { NOT_INSTALLED } from "../src/claude-cli.ts";
+import { Inference } from "../src/inference.ts";
 import { emptyUsage, type ChatMessage, type ChatRequest, type Usage } from "../src/llm.ts";
 import { submitReview } from "../src/prompts.ts";
 import { readTools, type Workspace } from "../src/tools.ts";
@@ -210,7 +211,7 @@ test("a direct call must start a conversation and offer only the tool to answer 
   await assert.rejects(chat({ ...request, tools: [...readTools, submitReview] }), /offers one tool to answer with/);
   await assert.rejects(chat({ ...request, tools: [] }), /offers one tool to answer with/);
   await assert.rejects(chat({ ...request, messages: [...request.messages, { role: "assistant", content: "earlier" }] }), /starts a conversation/);
-  await assert.rejects(chat(request), /claude exited with code 1: script ran out/);
+  await assert.rejects(chat(request), /claude exited with code 1: no result/);
 });
 
 test("the naive baseline runs on the engine", async () => {
@@ -722,4 +723,26 @@ test("the entry point writes the merge verdict beside the findings file, and non
   await promisify(execFile)(process.execPath, [join(import.meta.dirname, "../src/main.ts")], { timeout: 30_000, env: { ...env, RB_OUT: join(dir, "off", "findings.json") } });
   assert.equal(JSON.parse(readFileSync(join(dir, "off", "findings.json"), "utf8")).findings.length, 1);
   assert.equal(existsSync(join(dir, "off", "merge_verdict.json")), false);
+});
+
+test("CLI accounting uses final disjoint usage and reports API prices as estimates, with no raw errors", async () => {
+  const inference = new Inference();
+  const claude = fake([
+    done([], 2, [{ type: "assistant", message: { id: "m1", usage: { input_tokens: 1000 }, content: [] } }]),
+    { exit: 1, stderr: "Invalid API key secret-credential\nsource code" },
+  ]);
+  const chat = claudeCodeChat({ effort: null, command: claude.command, inference });
+  const request = { model: "opus", messages: [], tools: [submitReview], timeoutMs: 30_000 };
+  await chat(request);
+  await assert.rejects(chat(request), (err: unknown) => err instanceof Error && /Invalid API key/.test(err.message) && !/secret|source/.test(err.message));
+  const [success, failed] = inference.attempts;
+  assert.equal(success!.inputTokens, 400);
+  assert.equal(success!.cachedTokens, 300);
+  assert.equal(success!.uncachedTokens, 100);
+  assert.equal(success!.cacheWriteTokens, 90);
+  assert.equal(success!.actualUsd, null);
+  assert.equal(success!.estimatedUsd, 0.25);
+  assert.equal(failed!.status, "failed");
+  assert.equal(failed!.inputTokens, null);
+  assert.doesNotMatch(JSON.stringify(inference.attempts), /secret|source/);
 });

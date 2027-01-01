@@ -142,3 +142,50 @@ test("a login check that crashed fails the first attempt for a retry, and a repe
   assert.match(stderr, /attempt 2 also could not check the claude login/);
   assert.deepEqual(JSON.parse(readFileSync(env.RB_OUT!, "utf8")).findings, []);
 });
+
+test("the entry point saves failed Claude and successful fallback attempts together without changing findings usage", async (t) => {
+  const { dir, env } = signedOut(t);
+  const { url } = await fallbackServer(t);
+  const report = join(dir, "private", "inference.json");
+  const { code, stderr } = await run({
+    ...env, FAKE_SIGNED_IN: "1", RB_CONFIG_FALLBACK: "vendor/fallback", FALLBACK_API_KEY: "synthetic",
+    RB_FALLBACK_BASE_URL: url, RB_INFERENCE_OUT: report,
+  });
+  assert.equal(code, 0, stderr);
+  const raw = readFileSync(report, "utf8");
+  const written = JSON.parse(raw);
+  assert.equal(written.summary.succeeded, true);
+  assert.equal(written.summary.inputTokens, null);
+  assert.equal(written.summary.observed.inputTokens, 10);
+  assert.equal(written.fallback.attempts, 1);
+  assert.equal(written.byProvider["claude-code"].wasted, 1);
+  assert.equal(JSON.parse(readFileSync(env.RB_OUT!, "utf8")).usage.prompt_tokens, 10);
+  const csv = readFileSync(join(dir, "private", "inference.csv"), "utf8");
+  assert.doesNotMatch(raw + csv + stderr, /synthetic|export const a/);
+  assert.match(stderr, /inference: 2 attempts/);
+});
+
+test("inference output survives a failed review and never claims success", async (t) => {
+  const { dir, env } = signedOut(t);
+  const { code, stderr } = await run({ ...env, FAKE_SIGNED_IN: "1", RB_CONFIG_PROFILE: "economy" });
+  assert.equal(code, 1, stderr);
+  const report = JSON.parse(readFileSync(join(dir, "out", "inference.json"), "utf8"));
+  assert.equal(report.summary.succeeded, false);
+  assert.equal(report.summary.attempts, 1);
+  assert.equal(report.summary.confirmedFindings, null);
+  assert.equal(report.summary.coverage, null);
+  assert.equal(report.attempts[0].status, "failed");
+});
+
+test("an optimized swarm failure still exits nonzero on a repeat", async (t) => {
+  const { dir, env } = signedOut(t);
+  const { url, requests } = await fallbackServer(t);
+  const { code, stderr } = await run({
+    ...env, RB_CONFIG_ENGINE: "api", RB_MODEL_BASE_URL: url, MODEL_API_KEY: "synthetic",
+    RB_CONFIG_PROFILE: "economy", RB_CONFIG_SWARM: "on", RB_ATTEMPT: "2", RB_DIFF: join(dir, "missing.patch"),
+  });
+  assert.equal(code, 1, stderr);
+  assert.equal(requests.length, 0);
+  assert.throws(() => readFileSync(env.RB_OUT!, "utf8"), /ENOENT/);
+  assert.equal(JSON.parse(readFileSync(join(dir, "out", "inference.json"), "utf8")).summary.succeeded, false);
+});

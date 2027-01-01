@@ -1,5 +1,8 @@
 // A small client for any OpenAI-compatible chat completions API, or the OpenAI Responses API.
-import { mergeBodies } from "./endpoint.ts";
+import { setTimeout as delay } from "node:timers/promises";
+import { endpointOf, mergeBodies } from "./endpoint.ts";
+import { normalizeUsage, phaseOf, reportedTtft, type Inference } from "./inference.ts";
+import { schedule } from "./scheduler.ts";
 import type { ToolDefinition } from "./tools.ts";
 
 export interface ToolCall {
@@ -15,6 +18,10 @@ export interface ChatMessage {
   tool_call_id?: string;
   /** Provider reasoning blocks, which some models need returned unchanged on the next turn. */
   reasoning_details?: unknown;
+  /** Some chat providers require the reasoning text alongside the assistant's tool calls. */
+  reasoning_content?: string;
+  /** Response metadata only. A partial tool submission may still contain usable findings. */
+  truncated?: boolean;
   /** Original Responses output, preserved in order for stateless replay and saved transcripts. */
   response_output?: Array<Record<string, unknown>>;
   /**
@@ -31,9 +38,13 @@ export interface ChatRequest {
   /** A tool name forces that tool; otherwise the model chooses. */
   forceTool?: string;
   timeoutMs: number;
+  signal?: AbortSignal;
+  hedged?: boolean;
+  /** A hash identifying calls with a shared prompt prefix. */
+  cacheGroup?: string;
   /** Names who is asking, such as "s1" or "verifier", so usage can be totalled for each. */
   caller?: string;
-  /** The longest one attempt may take, when shorter than ATTEMPT_TIMEOUT_MS. */
+  /** Limit for one network attempt, excluding the scheduler queue. */
   attemptTimeoutMs?: number;
   /** Reasoning effort for this call, in place of the client's. */
   effort?: string;
@@ -74,9 +85,11 @@ export function roundedCost(cost: number | null): number | null {
 
 export class ModelError extends Error {
   readonly status: number;
-  constructor(status: number, message: string) {
+  readonly retryAfterMs?: number;
+  constructor(status: number, message: string, retryAfterMs?: number) {
     super(message);
     this.status = status;
+    if (retryAfterMs !== undefined) this.retryAfterMs = retryAfterMs;
   }
 }
 
@@ -85,9 +98,80 @@ const RETRY_DELAYS_MS = [1_000, 4_000, 10_000];
 const ATTEMPT_TIMEOUT_MS = 180_000;
 const MAX_OUTPUT_TOKENS = 16_000;
 
-function retryable(error: unknown): boolean {
-  if (error instanceof ModelError) return error.status === 408 || error.status === 429 || error.status >= 500;
-  return true; // network failures and timeouts
+function retryable(error: unknown): error is ModelError {
+  return error instanceof ModelError && (error.status === 408 || error.status === 429 || (error.status >= 500 && error.status < 600));
+}
+
+export function retryAfterMs(value: string | null, now = Date.now()): number | undefined {
+  if (!value || value.startsWith("-")) return undefined;
+  if (/^\d+(?:\.\d+)?$/.test(value)) return Math.ceil(Number(value) * 1000);
+  const date = Date.parse(value);
+  return Number.isFinite(date) ? Math.max(0, date - now) : undefined;
+}
+
+interface Destination {
+  baseUrl: string;
+  apiKey: string;
+}
+interface Fallback extends Destination {
+  model: string;
+}
+
+/** This variable holds secrets. Never include a parse error or any part of its value in diagnostics. */
+export function apiFallbacks(raw: string | undefined): Fallback[] {
+  if (!raw?.trim()) return [];
+  try {
+    const list = JSON.parse(raw);
+    if (!Array.isArray(list) || list.length > 3) throw new Error();
+    return list.map((entry) => {
+      if (typeof entry.model !== "string" || !entry.model.trim() || typeof entry.api_key !== "string" || typeof entry.base_url !== "string"
+        || Object.keys(entry).some((key) => !["model", "base_url", "api_key"].includes(key))) throw new Error();
+      const { baseUrl, apiKey } = endpointOf({ RB_MODEL_BASE_URL: entry.base_url, MODEL_API_KEY: entry.api_key }, "MODEL");
+      if (/[^\x20-\x7e]/.test(apiKey)) throw new Error();
+      return { baseUrl, apiKey, model: entry.model };
+    });
+  } catch {
+    throw new Error("REV_ENGINE_API_FALLBACKS must be a JSON array of at most three valid chat endpoints with base_url, api_key and model");
+  }
+}
+
+function aborted(signal?: AbortSignal): Error {
+  return signal?.aborted ? new DOMException("model request cancelled", "AbortError") : new ModelError(408, "model request timed out");
+}
+
+// One breaker per origin in this review. A rate limit suppresses new calls immediately.
+// Three consecutive transient failures also open the circuit until one probe can run.
+class Circuits {
+  private readonly state = new Map<string, { failures: number; until: number; probing: boolean }>();
+
+  wait(provider: string): number {
+    const state = this.state.get(provider);
+    if (!state) return 0;
+    return state.probing ? 250 : Math.max(0, state.until - Date.now());
+  }
+
+  admit(provider: string): boolean {
+    const state = this.state.get(provider);
+    if (this.wait(provider)) return false;
+    if (state?.until) state.probing = true;
+    return true;
+  }
+
+  finish(provider: string, failure: unknown): void {
+    const state = this.state.get(provider) ?? { failures: 0, until: 0, probing: false };
+    if (retryable(failure)) {
+      state.failures++;
+      const cooldown = state.failures >= 3 ? 15_000 : failure.status === 429 ? 1_000 : 0;
+      const ms = Math.max(cooldown, failure.retryAfterMs ?? 0);
+      if (ms) state.until = Math.max(state.until, Date.now() + ms);
+      state.probing = false;
+      this.state.set(provider, state);
+    } else if (failure) {
+      state.probing = false; // cancellation is not evidence that a stalled provider recovered
+    } else if (state.until <= Date.now()) {
+      this.state.delete(provider);
+    }
+  }
 }
 
 export interface ClientOptions {
@@ -104,12 +188,22 @@ export interface ClientOptions {
   /** Filled with the usage of each caller that names itself in its requests. */
   usageByCaller?: Map<string, Usage>;
   fetchImpl?: typeof fetch;
+  inference?: Inference;
+  /** Only explicitly authorized same-model chat endpoints are eligible. */
+  fallbacks?: Fallback[];
+  /** This client is itself a fallback for Claude Code. */
+  fallback?: boolean;
+  optimized?: boolean;
 }
 
 export function createChat(options: ClientOptions): Chat {
   const fetchImpl = options.fetchImpl ?? fetch;
   // The Responses API lets encrypted reasoning be replayed without storing the conversation with the provider.
   const responses = options.api === "responses";
+  const fallbacks = responses ? [] : options.fallbacks ?? [];
+  const optimized = options.optimized || fallbacks.length > 0;
+  const circuits = optimized ? new Circuits() : undefined;
+  if (/[^\x20-\x7e]/.test(options.apiKey)) throw new Error("invalid model API credential");
 
   /**
    * The request body: the extra fields for every model, then those for this model, then the call's
@@ -121,31 +215,6 @@ export function createChat(options: ClientOptions): Chat {
       .sort(([a], [b]) => a.length - b.length)
       .map(([, fields]) => fields);
     return { ...mergeBodies(options.extraBody, ...forModel, request.extraBody), ...standard };
-  }
-
-  async function post(path: string, body: Record<string, unknown>, timeoutMs: number): Promise<any> {
-    const response = await fetchImpl(`${options.baseUrl.replace(/\/$/, "")}/${path}`, {
-      method: "POST",
-      // A redirect must never forward reviewed code to a destination the operator did not choose.
-      redirect: "error",
-      headers: { authorization: `Bearer ${options.apiKey}`, "content-type": "application/json", "x-title": "rev-engine" },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    const text = await response.text();
-    if (!response.ok) throw new ModelError(response.status, `model API returned ${response.status}: ${text.slice(0, 300)}`);
-    let payload: any;
-    try {
-      payload = JSON.parse(text);
-    } catch {
-      throw new ModelError(502, "model API returned a body that is not JSON");
-    }
-    // Some providers report upstream failures inside a successful HTTP response.
-    if (payload?.error) {
-      const status = Number(payload.error.code) || 502;
-      throw new ModelError(status, `model API error ${status}: ${String(payload.error.message).slice(0, 300)}`);
-    }
-    return payload;
   }
 
   function recordUsage(request: ChatRequest, spent: Omit<Usage, "calls">): void {
@@ -163,7 +232,8 @@ export function createChat(options: ClientOptions): Chat {
     }
   }
 
-  async function responsesOnce(request: ChatRequest, timeoutMs: number, effort: string | null | undefined): Promise<ChatMessage> {
+  function responsesBody(request: ChatRequest): Record<string, unknown> {
+    const effort = request.effort ?? options.effort;
     const input: unknown[] = [];
     for (const message of request.messages) {
       if (message.role === "tool") {
@@ -187,8 +257,8 @@ export function createChat(options: ClientOptions): Chat {
     }
     const body = bodyOf(request, {
       model: request.model,
-      input,
       tools: request.tools.map((tool) => ({ type: "function", name: tool.function.name, description: tool.function.description, parameters: tool.function.parameters, strict: false })),
+      input,
       // Require a tool on this endpoint so a plain-text answer cannot bypass the
       // submission/second-look protocol. Chat-completions providers retain their existing policy.
       tool_choice: request.forceTool ? { type: "function", name: request.forceTool } : (request.tools.length ? "required" : "auto"),
@@ -197,16 +267,13 @@ export function createChat(options: ClientOptions): Chat {
       include: ["reasoning.encrypted_content"],
     });
     if (effort && body.reasoning === undefined) body.reasoning = { effort };
-    const payload = await post("responses", body, timeoutMs);
+    return body;
+  }
+
+  function responsesReply(payload: any): ChatMessage {
     if (!Array.isArray(payload?.output)) throw new ModelError(502, "model API returned no message");
-    recordUsage(request, {
-      promptTokens: Number(payload.usage?.input_tokens) || 0,
-      completionTokens: Number(payload.usage?.output_tokens) || 0,
-      cachedTokens: Number(payload.usage?.input_tokens_details?.cached_tokens) || 0,
-      costUsd: null, // Responses reports tokens, not a billed dollar amount.
-    });
     if (payload.status && payload.status !== "completed" && payload.status !== "incomplete") {
-      throw new ModelError(502, `model API returned response status ${payload.status}`);
+      throw new ModelError(502, "model API returned an unsuccessful response");
     }
 
     const texts: string[] = [];
@@ -222,6 +289,7 @@ export function createChat(options: ClientOptions): Chat {
     }
     const result: ChatMessage = { role: "assistant", content: texts.length ? texts.join("\n") : null };
     if (calls.length) result.tool_calls = calls;
+    if (payload.status === "incomplete") Object.defineProperty(result, "truncated", { value: true });
     // Token exhaustion can leave only unfinished reasoning. Let the agent ask again
     // without placing that unusable turn into the next request. Keep partial calls so
     // the agent can recover complete findings from a truncated submission.
@@ -232,29 +300,25 @@ export function createChat(options: ClientOptions): Chat {
     return result;
   }
 
-  async function once(request: ChatRequest, timeoutMs: number): Promise<ChatMessage> {
-    if (responses) return responsesOnce(request, timeoutMs, request.effort ?? options.effort);
-    const body = bodyOf(request, {
+  function chatBody(request: ChatRequest, alternate: boolean): Record<string, unknown> {
+    const standard = {
       model: request.model,
-      messages: request.messages.map(({ response_output, ...message }) => message),
       tools: request.tools,
+      messages: request.messages.map(({ response_output, provider, truncated, ...message }) => message),
       tool_choice: request.forceTool ? { type: "function", function: { name: request.forceTool } } : "auto",
       max_tokens: MAX_OUTPUT_TOKENS,
-    });
+    };
+    // An alternate gets the conversation and standard fields, never another endpoint's extras.
+    const body: Record<string, unknown> = alternate ? standard : bodyOf(request, standard);
     // The standard effort field, unless the extra fields already say how the model should reason.
     const effort = request.effort ?? options.effort;
     if (effort && body.reasoning === undefined && body.reasoning_effort === undefined) body.reasoning_effort = effort;
-    const payload = await post("chat/completions", body, timeoutMs);
-    const message = payload?.choices?.[0]?.message;
-    if (!message) throw new ModelError(502, "model API returned no message");
-    recordUsage(request, {
-      promptTokens: Number(payload.usage?.prompt_tokens) || 0,
-      completionTokens: Number(payload.usage?.completion_tokens) || 0,
-      cachedTokens: Number(payload.usage?.prompt_tokens_details?.cached_tokens) || 0,
-      // An endpoint that does not report what a call cost leaves the cost unknown, not zero.
-      costUsd: typeof payload.usage?.cost === "number" && Number.isFinite(payload.usage.cost) ? payload.usage.cost : null,
-    });
+    return body;
+  }
 
+  function chatReply(payload: any): ChatMessage {
+    const message = payload?.choices?.[0]?.message;
+    if (!message || typeof message !== "object") throw new ModelError(502, "model API returned no message");
     const result: ChatMessage = { role: "assistant", content: typeof message.content === "string" ? message.content : null };
     if (Array.isArray(message.tool_calls) && message.tool_calls.length) {
       result.tool_calls = message.tool_calls.map((call: any, index: number): ToolCall => ({
@@ -264,19 +328,144 @@ export function createChat(options: ClientOptions): Chat {
       }));
     }
     if (message.reasoning_details) result.reasoning_details = message.reasoning_details;
-    if (typeof payload.provider === "string") Object.defineProperty(result, "provider", { value: payload.provider, enumerable: false });
+    if (typeof message.reasoning_content === "string") result.reasoning_content = message.reasoning_content;
+    if (payload.choices[0].finish_reason === "length") Object.defineProperty(result, "truncated", { value: true });
+    if (typeof payload.provider === "string" && /^[\w .()-]{1,80}$/.test(payload.provider)) Object.defineProperty(result, "provider", { value: payload.provider, enumerable: false });
     return result;
   }
 
-  return async function chat(request: ChatRequest): Promise<ChatMessage> {
-    const deadline = Date.now() + request.timeoutMs;
-    for (let attempt = 0; ; attempt += 1) {
+  async function send(target: Destination, body: string, signal: AbortSignal): Promise<{ response: Response; payload: any }> {
+    let response: Response;
+    let text: string;
+    try {
+      response = await fetchImpl(`${target.baseUrl.replace(/\/$/, "")}/${responses ? "responses" : "chat/completions"}`, {
+        method: "POST",
+        // A redirect must never forward reviewed code to a destination the operator did not choose.
+        redirect: "error",
+        headers: { authorization: `Bearer ${target.apiKey}`, "content-type": "application/json", "x-title": "rev-engine" },
+        body, signal,
+      });
+      text = await response.text();
+    } catch (error) {
+      // Neither a network exception nor an error body is safe to log. Treat local errors
+      // (including disallowed redirects) separately so they never trigger failover.
+      if (signal.aborted) throw error;
+      if (error instanceof Error && !/redirect/i.test(String(error.cause)) &&
+          /fetch failed|network|socket|ECONN|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|terminated|timeout/i.test(error.message)) {
+        throw new ModelError(502, "model API network failure");
+      }
+      throw new Error("could not send model request");
+    }
+    let payload: any;
+    try { payload = JSON.parse(text); } catch { /* non-JSON error pages still carry a useful HTTP status */ }
+    return { response, payload };
+  }
+
+  async function dispatch(
+    request: ChatRequest, id: number, attempt: number, target: Destination, body: string, signal: AbortSignal, requestStarted: number,
+  ): Promise<ChatMessage | null> {
+    const provider = new URL(target.baseUrl).origin;
+    const caller = request.caller ?? "anonymous";
+    const queued = Date.now();
+    const secondLook = request.messages.some((message) => message.tool_calls?.some((call) => call.function.name === "submit_review"));
+    const tokens = Math.ceil(Buffer.byteLength(body) / 3) + MAX_OUTPUT_TOKENS;
+    return schedule({ provider, model: request.model, caller, tokens, signal, ...(request.cacheGroup ? { cacheGroup: request.cacheGroup } : {}) }, async () => {
+      if (signal.aborted) throw aborted(request.signal);
+      // The circuit may have opened while this attempt waited in the scheduler.
+      if (circuits && !circuits.admit(provider)) return null;
+      const started = Date.now();
+      const limit = request.attemptTimeoutMs ?? (optimized ? request.timeoutMs : ATTEMPT_TIMEOUT_MS);
+      const timeout = optimized ? limit : Math.min(limit, ATTEMPT_TIMEOUT_MS);
+      const attemptSignal = AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, Math.ceil(timeout)))]);
+      let usage = normalizeUsage(null);
+      let httpStatus: number | undefined;
+      let ttftMs: number | null = null;
+      let failure: unknown;
       try {
-        return await once(request, Math.max(1_000, Math.min(request.attemptTimeoutMs ?? ATTEMPT_TIMEOUT_MS, ATTEMPT_TIMEOUT_MS, deadline - Date.now())));
+        const { response, payload } = await send(target, body, attemptSignal);
+        httpStatus = response.status;
+        usage = normalizeUsage(payload?.usage);
+        ttftMs = reportedTtft(payload);
+        if (attemptSignal.aborted) throw aborted(request.signal);
+        const retry = retryAfterMs(response.headers.get("retry-after"));
+        if (!response.ok) throw new ModelError(response.status, `model API returned ${response.status}`, retry);
+        if (!payload) throw new ModelError(502, "model API returned no JSON response");
+        if (payload.error) {
+          const code = Number(payload.error.code ?? payload.error.status);
+          const kind = String(payload.error.code ?? payload.error.type ?? "");
+          const status = Number.isInteger(code) && code >= 400 && code <= 599 ? code
+            : /rate.?limit/i.test(kind) ? 429 : /server|overload|unavailable|timeout/i.test(kind) ? 503
+            : kind ? 400 : 502;
+          throw new ModelError(status, `model API error ${status}`, retry);
+        }
+        const reply = responses ? responsesReply(payload) : chatReply(payload);
+        // Preserve the original, successful-call counters in the benchmark findings file.
+        recordUsage(request, {
+          promptTokens: usage.inputTokens ?? 0, completionTokens: usage.outputTokens ?? 0,
+          cachedTokens: usage.cachedTokens ?? 0, costUsd: usage.actualUsd,
+        });
+        return reply;
       } catch (error) {
-        const delay = RETRY_DELAYS_MS[attempt];
-        if (delay === undefined || !retryable(error) || Date.now() + delay >= deadline) throw error;
-        await new Promise((resolve) => setTimeout(resolve, delay));
+        failure = attemptSignal.aborted ? aborted(request.signal) : error;
+        throw failure;
+      } finally {
+        circuits?.finish(provider, failure);
+        options.inference?.record({
+          request: id, attempt, caller, phase: secondLook ? "second look" : phaseOf(caller), provider, model: request.model,
+          hedged: Boolean(request.hedged), fallback: Boolean(options.fallback || target !== options), queueMs: started - queued,
+        }, {
+          usage, elapsedMs: Date.now() - started, requestLatencyMs: Date.now() - requestStarted, ttftMs, ...(httpStatus !== undefined ? { httpStatus } : {}),
+          status: !failure ? "success" : request.signal?.aborted ? "cancelled" : attemptSignal.aborted ? "timeout" : "failed",
+        });
+      }
+    });
+  }
+
+  return async function chat(request: ChatRequest): Promise<ChatMessage> {
+    const requestStarted = Date.now();
+    const deadline = requestStarted + request.timeoutMs;
+    if (request.signal?.aborted || request.timeoutMs <= 0) throw aborted(request.signal);
+    const timeout = AbortSignal.timeout(Math.ceil(request.timeoutMs));
+    const signal = request.signal ? AbortSignal.any([request.signal, timeout]) : timeout;
+    const targets: Destination[] = [options, ...fallbacks.filter((entry) => entry.model === request.model && entry.baseUrl !== options.baseUrl)];
+    const id = options.inference?.request() ?? 0;
+    const wait = async (ms: number): Promise<void> => {
+      try { await delay(ms, undefined, { signal }); } catch { throw aborted(request.signal); }
+    };
+    // Reuse serialization across retries. Keep a separate standard-only body for alternates.
+    const primary = JSON.stringify(responses ? responsesBody(request) : chatBody(request, false));
+    let alternate: string | undefined;
+    let last: ModelError | undefined;
+    let attempt = 0;
+    let next = 0;
+    for (;;) {
+      if (signal.aborted || Date.now() >= deadline) throw aborted(request.signal);
+      const waits = targets.map((target) => circuits?.wait(new URL(target.baseUrl).origin) ?? 0);
+      const index = targets.map((_, i) => (next + i) % targets.length).find((i) => !waits[i]);
+      if (index === undefined) {
+        const cooldown = Math.min(...waits);
+        if (Date.now() + cooldown >= deadline) throw last ?? new ModelError(503, "model providers cooling down", cooldown);
+        await wait(cooldown);
+        continue;
+      }
+      const target = targets[index]!;
+      const body = target === options ? primary : (alternate ??= JSON.stringify(chatBody(request, true)));
+      try {
+        const reply = await dispatch(request, id, attempt + 1, target, body, signal, requestStarted);
+        if (reply) return reply;
+        continue; // a queued attempt was skipped before dispatch
+      } catch (error) {
+        if (signal.aborted) throw aborted(request.signal);
+        if (!retryable(error) || attempt >= RETRY_DELAYS_MS.length) throw error;
+        last = error;
+        next = (index + 1) % targets.length;
+        const backoff = optimized ? Math.ceil(1000 * 2 ** attempt * (1 + Math.random() / 2)) : RETRY_DELAYS_MS[attempt]!;
+        attempt++;
+        // An available alternative need not wait for a different provider's Retry-After.
+        if (attempt < targets.length && !waits[next]) continue;
+        const pause = Math.max(backoff, targets.length === 1 ? error.retryAfterMs ?? 0 : 0);
+        if (Date.now() + pause >= deadline) throw error;
+        await wait(pause);
       }
     }
   };

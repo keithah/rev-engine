@@ -362,3 +362,31 @@ test("auto reaches the configured destination with the resolved request format",
     assert.ok(sent);
   }
 });
+
+test("replays DeepSeek reasoning on tool turns without serializing transport metadata", async () => {
+  const sent: any[] = [];
+  const chat = createChat({
+    apiKey: "key", baseUrl: "https://example.test/v1", usage: emptyUsage(), effort: null,
+    fetchImpl: async (_, init) => {
+      sent.push(JSON.parse(String(init?.body)));
+      return Response.json({ provider: "Router", choices: [{ finish_reason: "length", message: {
+        reasoning_content: "keep verbatim", tool_calls: [{ id: "a", function: { name: "read_file", arguments: "{}" } }],
+      } }] });
+    },
+  });
+  const reply = await chat(directRequest);
+  assert.equal(reply.truncated, true);
+  assert.ok(!JSON.stringify(reply).includes("truncated"));
+  await chat({ ...directRequest, messages: [reply, { role: "tool", tool_call_id: "a", content: "file" }] });
+  assert.deepEqual(Object.keys(sent[0]).slice(0, 3), ["model", "tools", "messages"]);
+  assert.equal(sent[1].messages[0].reasoning_content, "keep verbatim");
+  assert.equal(sent[1].messages[0].truncated, undefined);
+  assert.equal(sent[1].messages[0].provider, undefined);
+});
+
+test("marks incomplete Responses submissions as truncated outside of the conversation", async () => {
+  const chat = directClient(async () => Response.json({ status: "incomplete", output: textOutput }));
+  const reply = await chat(directRequest);
+  assert.equal(reply.truncated, true);
+  assert.ok(!JSON.stringify(reply).includes("truncated"));
+});

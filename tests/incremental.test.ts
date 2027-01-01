@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -75,12 +75,13 @@ function fixture(t: TestContext, dependency = "") {
   write(alpha, source(1));
   write(beta, limits(5));
   const head = commit();
-  const config = loadConfig({
+  const inputs = {
     ...env, RB_NWO: "example/repo", RB_PR_NUMBER: "3", RB_BASE: base, RB_HEAD: head, RB_REPO: repo,
     RB_OUT: join(root, "findings.json"), RB_DIFF: join(root, "diff.patch"),
     RB_PR_JSON: join(root, "pr.json"), RB_PRIOR_JSON: join(root, "prior.json"),
     RB_MODEL_BASE_URL: "https://model.example.test", MODEL_API_KEY: "test-secret",
-  });
+  };
+  const config = loadConfig(inputs);
   const patch = () => writeFileSync(config.diffPath, git("diff", config.base, config.head));
   patch();
   const update = (file: string, text: string) => {
@@ -98,7 +99,7 @@ function fixture(t: TestContext, dependency = "") {
     const trace = JSON.parse(readFileSync(join(root, "swarm.json"), "utf8"));
     return { result, trace, callers: calls.map(({ caller }) => caller!).sort() };
   };
-  return { config, repo, dir, state, update, write, review, patch };
+  return { config, inputs, repo, dir, state, update, write, review, patch };
 }
 
 function answer(request: ChatRequest, findings: unknown[] = [], repeated = false) {
@@ -116,6 +117,44 @@ function answer(request: ChatRequest, findings: unknown[] = [], repeated = false
 }
 
 const all = ["c1/logic", "c2/logic", "global/together"];
+
+test("entry point invalidates incremental jobs when a fallback rotates, changes or is removed", (t) => {
+  const { config, inputs, state, update } = fixture(t);
+  update(beta, limits(2)); // One changed file, visible to both the chunk and global reviewer.
+  const program = `
+    const failPrimary = Boolean(process.env.REV_ENGINE_API_FALLBACKS);
+    globalThis.fetch = async (url, init) => {
+      if (process.env.REV_ENGINE_API_FALLBACKS) throw new Error("unexpected inherited fallback");
+      if (failPrimary && url.startsWith(process.env.RB_MODEL_BASE_URL)) return new Response(null, { status: 503 });
+      const prompt = JSON.parse(init.body).messages[1].content;
+      const length = Number(/exactly (\\d+) checked entries/.exec(prompt)[1]);
+      const checked = Array.from({ length }, (_, i) => "${alpha}:2 checked threshold " + i);
+      const submit = { name: "submit_review", arguments: JSON.stringify({ checked, findings: [] }) };
+      return Response.json({ choices: [{ message: { tool_calls: [{ id: "submit", function: submit }] } }] });
+    };
+    await import(${JSON.stringify(new URL("../src/main.ts", import.meta.url).href)});
+  `;
+  const run = (fallbacks?: string) => {
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", program], {
+      encoding: "utf8", timeout: 10_000, env: {
+        PATH: process.env.PATH, ...inputs, RB_HEAD: config.head,
+        ...(fallbacks ? { REV_ENGINE_API_FALLBACKS: fallbacks } : {}),
+      },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const trace = readFileSync(join(dirname(inputs.RB_OUT), "swarm.json"), "utf8");
+    assert.doesNotMatch(result.stderr + trace + readFileSync(state, "utf8"), /secret|alternate\.test/);
+    return JSON.parse(trace).incremental.reused;
+  };
+  const alternate = { base_url: "https://alternate.test/v1", model: config.models[0], api_key: "alternate-secret" };
+  assert.equal(run(JSON.stringify([alternate])), 0);
+  assert.equal(run(JSON.stringify([alternate], null, 2)), 1);
+  alternate.api_key = "new-secret";
+  assert.equal(run(JSON.stringify([alternate])), 0);
+  alternate.base_url += "/other";
+  assert.equal(run(JSON.stringify([alternate])), 0);
+  assert.equal(run(), 0);
+});
 
 test("private snapshots resume independent checked jobs, keep globals fresh and verify every proposal again", async (t) => {
   const { config, review, state, dir } = fixture(t);

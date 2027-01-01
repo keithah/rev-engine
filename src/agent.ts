@@ -87,7 +87,8 @@ function objectFromText(text: string): Record<string, unknown> | null {
  * first two. Null when no entry is complete.
  */
 export function completeEntries(text: string): Record<string, unknown> | null {
-  const list = /"([A-Za-z_]\w*)"\s*:\s*\[/.exec(text);
+  // A checked submission may put its checklist before its findings.
+  const list = /"(findings)"\s*:\s*\[/.exec(text) ?? /"([A-Za-z_]\w*)"\s*:\s*\[/.exec(text);
   if (!list) return null;
   const entries: unknown[] = [];
   let at = list.index + list[0].length;
@@ -233,20 +234,32 @@ async function loop(options: AgentOptions, held: Held): Promise<Record<string, u
     const elapsed = Math.round((Date.now() - started) / 1000);
     log(`${who}: turn ${turn} at ${elapsed}s: ${calls.map((call) => label(call.function.name, call.function.arguments)).join(", ") || "text"}`);
 
-    const submission = calls.find((call) => call.function.name === submitName);
+    const submissions = calls.filter((call) => call.function.name === submitName);
+    const submission = submissions[0];
     if (options.checkSubmission && (submission || !calls.length || reply.truncated)) {
       // A JSON fragment inside malformed text can look like an entire empty submission.
       // Check the whole reply, including answers sent as text and the final forced turn.
-      const raw = submission?.function.arguments ?? reply.content ?? "";
-      const value = parseObject(raw);
-      const partial = value ? null : completeEntries(raw);
-      const truncated = Boolean(reply.truncated || partial);
       let next: string | null;
       let accepted = false;
       try {
+        if (calls.length > 1) {
+          // Preserve every complete proposal as partial work. No parallel
+          // submission can close coverage, even if it looks valid in isolation.
+          for (const { function: { arguments: raw } } of submissions) {
+            const partial = parseObject(raw) ?? completeEntries(raw);
+            if (!partial) continue;
+            try { await options.checkSubmission(partial, true); }
+            catch (error) { if (!(error instanceof SubmissionProblem)) throw error; }
+          }
+          throw new SubmissionProblem("invalid_submission", `Call ${submitName} alone with a single valid JSON object.`);
+        }
+        const raw = submission?.function.arguments ?? reply.content ?? "";
+        const value = parseObject(raw);
+        const partial = value ? null : completeEntries(raw);
+        const truncated = Boolean(reply.truncated || partial);
         if (value || partial) await options.checkSubmission((value ?? partial)!, truncated);
         if (truncated) throw new SubmissionProblem("truncated", "Output cut off. Submit a complete, shorter answer.");
-        if (!value || calls.length > 1) throw new SubmissionProblem("invalid_submission", `Call ${submitName} alone with a single valid JSON object.`);
+        if (!value) throw new SubmissionProblem("invalid_submission", `Call ${submitName} alone with a single valid JSON object.`);
         held.submissions.push(value);
         accepted = true;
         next = secondLook && !wrappingUp && deadline - Date.now() > 2 * wrapUpMs ? secondLook.message(held.submissions.length) : null;

@@ -337,7 +337,12 @@ export function createChat(options: ClientOptions): Chat {
     }
     if (message.reasoning_details) result.reasoning_details = message.reasoning_details;
     if (typeof message.reasoning_content === "string") result.reasoning_content = message.reasoning_content;
-    if (payload.choices[0].finish_reason === "length") Object.defineProperty(result, "truncated", { value: true });
+    // An error or content filter can still return valid-looking arguments.
+    // Keep partial proposals for correction but never certify checked coverage.
+    const finish = payload.choices[0].finish_reason;
+    if (finish !== undefined && !["stop", "tool_calls", "function_call"].includes(finish)) {
+      Object.defineProperty(result, "truncated", { value: true });
+    }
     if (typeof payload.provider === "string" && /^[\w .()-]{1,80}$/.test(payload.provider)) Object.defineProperty(result, "provider", { value: payload.provider, enumerable: false });
     return result;
   }
@@ -371,7 +376,7 @@ export function createChat(options: ClientOptions): Chat {
 
   async function dispatch(
     request: ChatRequest, id: number, attempt: number, target: Destination, body: string, signal: AbortSignal, requestStarted: number,
-    queued: number,
+    queued: number, canFailover: boolean,
   ): Promise<ChatMessage> {
     const provider = new URL(target.baseUrl).origin;
     const caller = request.caller ?? "anonymous";
@@ -386,7 +391,11 @@ export function createChat(options: ClientOptions): Chat {
       // The circuit may have opened while this attempt waited in the scheduler.
       const probe = circuits?.admit(provider) === "probe";
       const limit = request.attemptTimeoutMs ?? (optimized ? request.timeoutMs : ATTEMPT_TIMEOUT_MS);
-      const timeout = optimized ? limit : Math.min(limit, ATTEMPT_TIMEOUT_MS);
+      // Budget after admission. A stall should leave a quarter of the remaining
+      // call (at most a minute) for an untried, available same-model endpoint.
+      const remaining = requestStarted + request.timeoutMs - started;
+      const reserve = canFailover ? Math.min(60_000, remaining / 4) : 0;
+      const timeout = optimized ? Math.min(limit, remaining - reserve) : Math.min(limit, ATTEMPT_TIMEOUT_MS);
       const attemptSignal = AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, Math.ceil(timeout)))]);
       let usage = normalizeUsage(null);
       let httpStatus: number | undefined;
@@ -477,7 +486,8 @@ export function createChat(options: ClientOptions): Chat {
       const target = targets[index]!;
       const body = target === options ? primary : (alternate ??= JSON.stringify(chatBody(request, true)));
       try {
-        return await dispatch(request, id, attempt + 1, target, body, signal, requestStarted, queued);
+        const canFailover = attempt < RETRY_DELAYS_MS.length && ready.some((i) => i !== index && !tried.has(i));
+        return await dispatch(request, id, attempt + 1, target, body, signal, requestStarted, queued, canFailover);
       } catch (error) {
         if (signal.aborted) throw aborted(request.signal);
         if (error instanceof ProviderCooling) circuits?.cool(providers[index]!, error.retryAfterMs);

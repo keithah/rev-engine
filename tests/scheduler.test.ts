@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
+import { hedge } from "../experiments/prototypes/swarm/review.ts";
 import { Inference } from "../src/inference.ts";
 import { createChat, emptyUsage } from "../src/llm.ts";
 import { ProviderCooling, schedule } from "../src/scheduler.ts";
@@ -212,6 +213,31 @@ const call = { model: "example", caller: "seat", tools: [], messages: [], timeou
 const primary = { apiKey: "primary", baseUrl: "https://private-host.test/v1", effort: null };
 const alternate = { apiKey: "alternate", baseUrl: "https://other.test/v1", model: call.model };
 const reply = () => Response.json({ choices: [{ message: { content: "ok" } }] });
+
+for (const failure of [false, true]) {
+  test(`a queued hedge ${failure ? "runs after failure" : "never reaches the provider after success"}`, async (t) => {
+    configure(t, { RB_CONFIG_SWARM_CONCURRENCY: "1", RB_CONFIG_RPM: "2" });
+    const inference = new Inference();
+    const hedges = { count: 0 };
+    let sent = 0;
+    const chat = createChat({
+      ...primary, baseUrl: `https://queued-${failure}.test`, usage: emptyUsage(), inference, optimized: true,
+      fetchImpl: async () => {
+        if (++sent === 1) {
+          await delay(30);
+          if (failure) return new Response(null, { status: 400 });
+        }
+        return reply();
+      },
+    });
+    assert.equal((await hedge(chat, 5, hedges)(call)).content, "ok");
+    assert.equal(hedges.count, 1);
+    assert.equal(sent, failure ? 2 : 1);
+    assert.deepEqual(inference.attempts.map((row) => row.hedged), failure ? [false, true] : [false]);
+    // A cancelled waiter must leave the second RPM slot for another job.
+    if (!failure) assert.equal((await chat(call)).content, "ok");
+  });
+}
 
 test("a shared 429 beyond the deadline fails queued single-provider reviews without another attempt", async (t) => {
   shared(t);

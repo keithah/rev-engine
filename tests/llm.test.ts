@@ -384,6 +384,26 @@ test("replays DeepSeek reasoning on tool turns without serializing transport met
   assert.equal(sent[1].messages[0].provider, undefined);
 });
 
+test("reserve failover time only for eligible alternatives and cap it for slow reasoning", async (t) => {
+  const timeouts: number[] = [];
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    timeouts.push(ms);
+    return new AbortController().signal;
+  });
+  const eligible = { baseUrl: "https://alternate.test", apiKey: "offline", model: directRequest.model };
+  const request = { ...directRequest, timeoutMs: 600_000 };
+  for (const fallbacks of [[], [{ ...eligible, model: "other" }], [eligible]]) {
+    const chat = createChat({
+      baseUrl: "https://primary.test", apiKey: "offline", effort: null, usage: emptyUsage(),
+      optimized: true, fallbacks, fetchImpl: replying({}),
+    });
+    await chat(request);
+    assert.deepEqual(timeouts.splice(0), [600_000, fallbacks[0] === eligible ? 540_000 : 600_000]);
+  }
+});
+
 test("marks incomplete Responses submissions as truncated outside of the conversation", async () => {
   const chat = directClient(async () => Response.json({ status: "incomplete", output: textOutput }));
   const reply = await chat(directRequest);

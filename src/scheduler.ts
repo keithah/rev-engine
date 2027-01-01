@@ -252,12 +252,12 @@ function shared(file: string, change: (state: State) => void): void {
   }
 }
 
-interface Done {
-  resolve: () => void;
+interface Done<T = void> {
+  resolve: (value: T) => void;
   reject: (error: unknown) => void;
 }
 
-interface Waiting extends Done {
+interface Waiting extends Done<boolean> {
   reroute: boolean;
   job: Ticket;
   signal: AbortSignal;
@@ -285,7 +285,13 @@ class Queue {
       signal.addEventListener("abort", abort, { once: true });
       this.waiting.set(job.id, {
         job, signal, reroute,
-        resolve: () => { signal.removeEventListener("abort", abort); resolve(); },
+        resolve: (afterSuccess) => {
+          signal.removeEventListener("abort", abort);
+          // Let the completed chat cancel its queued hedge before dispatch.
+          // The signal check in schedule refunds a cancelled reservation.
+          if (afterSuccess) setImmediate(resolve);
+          else resolve();
+        },
         reject: (error) => { signal.removeEventListener("abort", abort); reject(error); },
       });
       this.wake();
@@ -346,6 +352,7 @@ class Queue {
       this.finished = [];
       return;
     }
+    const afterSuccess = this.finished.some((item) => item.ok);
     for (const item of this.finished) item.resolve();
     this.finished = [];
     for (const [id, error] of removed) {
@@ -354,7 +361,7 @@ class Queue {
     }
     for (const { job, resolve } of admitted) {
       this.waiting.delete(job.id);
-      resolve();
+      resolve(afterSuccess);
     }
     if (this.waiting.size) this.timer = setTimeout(() => this.flush(), this.file ? 50 : 100);
   }

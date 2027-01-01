@@ -315,7 +315,7 @@ export async function openIncremental(config: Config, settings: SwarmSettings, i
     // A keyed fingerprint also isolates credentials and private endpoint extras.
     // Runtime filenames differ between invocations and carry no review settings.
     const options = Object.entries(config).filter(([name]) => !name.endsWith("Path") && !["head", "repoDir", "attempt"].includes(name));
-    const configuration = store.sign([options, settings, process.env.REV_ENGINE_API_FALLBACKS]);
+    const configuration = store.sign([options, settings]);
     const scope = digest([engine, prompts, repository, base, mergeBase, configuration, input.shared, input.pr, input.prior, global]);
     const diff = digest(input.diff);
     const previous = store.load();

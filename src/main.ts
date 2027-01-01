@@ -1,4 +1,5 @@
 // Container entry point: review the mounted pull request and write the findings file.
+import { createHash } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { describeSettings, loadConfig, type Config } from "./config.ts";
@@ -38,6 +39,13 @@ try {
   fallbacks = apiFallbacks(process.env.REV_ENGINE_API_FALLBACKS);
   delete process.env.REV_ENGINE_API_FALLBACKS; // never pass these credentials to child processes
   if (fallbacks.length && config.endpoint?.api !== "chat") throw new Error("REV_ENGINE_API_FALLBACKS requires a chat completions endpoint");
+  if (fallbacks.length) {
+    const hash = createHash("sha256");
+    for (const { baseUrl, model, apiKey } of fallbacks) {
+      hash.update(JSON.stringify([baseUrl, model, apiKey.length])).update(apiKey);
+    }
+    config.apiFallbackDigest = hash.digest("hex");
+  }
   if (optimized || process.env.RB_INFERENCE_OUT?.trim() || process.env.RB_CONFIG_PRICING?.trim() || fallbacks.length) {
     const path = process.env.RB_INFERENCE_OUT?.trim() || join(dirname(config.outPath), "inference.json");
     const outputs = [config.outPath, config.detailsOutPath, config.transcriptOutPath, config.contextOutPath,

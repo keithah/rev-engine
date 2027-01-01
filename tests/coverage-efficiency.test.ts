@@ -8,7 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { hedge, swarmReview, swarmSettings } from "../experiments/prototypes/swarm/review.ts";
 import { CHUNK_TASKS, DEFAULT_TASK_NAMES, GLOBAL_TASKS } from "../experiments/prototypes/swarm/tasks.ts";
 import { loadConfig } from "../src/config.ts";
-import { ModelError, type Chat, type ChatMessage, type ChatRequest } from "../src/llm.ts";
+import { createChat, emptyUsage, ModelError, type Chat, type ChatMessage, type ChatRequest } from "../src/llm.ts";
 
 function fixture(t: TestContext, overrides: Record<string, string> = {}) {
   const parent = mkdtempSync(join(tmpdir(), "coverage-"));
@@ -183,6 +183,58 @@ test("a corrected checklist retains sound proposals from a cut-off submission", 
   assert.equal(calls, 2);
   assert.equal(outcome.findings.length, 1);
   assert.equal(trace().agents[0].completion, "completed_with_findings");
+});
+
+for (const kind of ["parallel", "checked first"]) {
+  test(`a clean correction preserves complete findings from an ambiguous submission (${kind})`, async (t) => {
+    const { run, trace } = fixture(t);
+    let calls = 0;
+    const outcome = await run(async (request) => {
+      if (request.caller!.startsWith("verifier")) return answer(request, ballot);
+      if (++calls > 1) return answer(request, clean);
+      if (kind === "checked first") {
+        return answer(request, `{"checked":${JSON.stringify(checked)},"findings":[${JSON.stringify(finding)},{"file":`);
+      }
+      const first = answer(request, clean);
+      first.tool_calls!.push({ ...answer(request, report).tool_calls![0]!, id: "second" });
+      return first;
+    });
+    assert.equal(calls, 2);
+    assert.equal(outcome.findings.length, 1);
+    assert.equal(trace().agents[0].completion, "completed_with_findings");
+  });
+}
+
+test("unsuccessful provider finishes cannot pass checked coverage with a valid-looking empty answer", async (t) => {
+  const { run } = fixture(t, { RB_CONFIG_SWARM_CONCURRENCY: "1" });
+  for (const finish_reason of ["error", "content_filter"]) {
+    const chat = createChat({
+      baseUrl: "https://filtered.test", apiKey: "offline", usage: emptyUsage(), effort: null, optimized: true,
+      fetchImpl: async (_, init) => Response.json({
+        choices: [{ finish_reason, message: answer(JSON.parse(String(init?.body)), clean) }],
+      }),
+    });
+    await assert.rejects(run(chat), { message: /incomplete coverage/, coverage: { completed: 0, planned: 1 } });
+  }
+});
+
+test("a stalled primary leaves time for an eligible fallback within a checked job's deadline", async (t) => {
+  const { config, run } = fixture(t, { RB_CONFIG_SWARM_CONCURRENCY: "1" });
+  config.budgetMs = 3_000;
+  const attempts: string[] = [];
+  const chat = createChat({
+    baseUrl: "https://slow.test", apiKey: "offline", usage: emptyUsage(), effort: null, optimized: true,
+    fallbacks: [{ baseUrl: "https://available.test", apiKey: "offline", model: config.models[0]! }],
+    fetchImpl: async (url, init) => {
+      const host = new URL(String(url)).hostname;
+      attempts.push(host);
+      if (host === "slow.test") await delay(5_000, undefined, { signal: init!.signal! });
+      return Response.json({ choices: [{ message: answer(JSON.parse(String(init?.body)), clean) }] });
+    },
+  });
+  const result = await run(chat);
+  assert.deepEqual(attempts, ["slow.test", "available.test"]);
+  assert.deepEqual(result.coverage, { completed: 1, planned: 1 });
 });
 
 test("a grouped chunk needs evidence for every task, including on the normal pace", async (t) => {

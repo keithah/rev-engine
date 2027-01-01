@@ -371,12 +371,15 @@ export function createChat(options: ClientOptions): Chat {
 
   async function dispatch(
     request: ChatRequest, id: number, attempt: number, target: Destination, body: string, signal: AbortSignal, requestStarted: number,
-    queued: number, reroute: boolean,
+    queued: number,
   ): Promise<ChatMessage> {
     const provider = new URL(target.baseUrl).origin;
     const caller = request.caller ?? "anonymous";
     const secondLook = request.messages.some((message) => message.tool_calls?.some((call) => call.function.name === "submit_review"));
     const tokens = Math.ceil(Buffer.byteLength(body) / 3) + MAX_OUTPUT_TOKENS;
+    // Even a single origin can be unavailable past the deadline. Only clients with
+    // a circuit can wait outside the scheduler without immediately requeueing.
+    const reroute = Boolean(circuits);
     return schedule({ provider, model: request.model, caller, tokens, signal, reroute, ...(request.cacheGroup ? { cacheGroup: request.cacheGroup } : {}) }, async () => {
       const started = Date.now();
       if (signal.aborted || started >= requestStarted + request.timeoutMs) throw new SkippedAttempt();
@@ -437,7 +440,6 @@ export function createChat(options: ClientOptions): Chat {
     const signal = request.signal ? AbortSignal.any([request.signal, timeout]) : timeout;
     const targets: Destination[] = [options, ...fallbacks.filter((entry) => entry.model === request.model && entry.baseUrl !== options.baseUrl)];
     const providers = targets.map((target) => new URL(target.baseUrl).origin);
-    const reroute = new Set(providers).size > 1;
     const id = options.inference?.request() ?? 0;
     const wait = async (ms: number): Promise<void> => {
       try { await delay(ms, undefined, { signal }); } catch { throw aborted(request.signal); }
@@ -475,7 +477,7 @@ export function createChat(options: ClientOptions): Chat {
       const target = targets[index]!;
       const body = target === options ? primary : (alternate ??= JSON.stringify(chatBody(request, true)));
       try {
-        return await dispatch(request, id, attempt + 1, target, body, signal, requestStarted, queued, reroute);
+        return await dispatch(request, id, attempt + 1, target, body, signal, requestStarted, queued);
       } catch (error) {
         if (signal.aborted) throw aborted(request.signal);
         if (error instanceof ProviderCooling) circuits?.cool(providers[index]!, error.retryAfterMs);

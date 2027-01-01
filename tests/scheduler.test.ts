@@ -213,6 +213,46 @@ const primary = { apiKey: "primary", baseUrl: "https://private-host.test/v1", ef
 const alternate = { apiKey: "alternate", baseUrl: "https://other.test/v1", model: call.model };
 const reply = () => Response.json({ choices: [{ message: { content: "ok" } }] });
 
+test("a shared 429 beyond the deadline fails queued single-provider reviews without another attempt", async (t) => {
+  shared(t);
+  process.env.RB_CONFIG_SWARM_CONCURRENCY = "5";
+  process.env.RB_CONFIG_PROVIDER_CONCURRENCY = "3";
+  const inference = new Inference();
+  let sent = 0;
+  // Separate clients have independent circuits. The cold prefix queues the second behind the first.
+  const review = () => createChat({
+    ...primary, usage: emptyUsage(), inference, optimized: true,
+    fetchImpl: async () => {
+      sent++;
+      return new Response(null, { status: 429, headers: { "retry-after": "120" } });
+    },
+  })({ ...call, cacheGroup: "cold" });
+  await Promise.all([
+    assert.rejects(review(), { status: 429 }),
+    assert.rejects(review(), { status: 503, message: "model providers cooling down" }),
+  ]);
+  assert.equal(sent, 1);
+  assert.deepEqual(inference.attempts.map((row) => [row.attempt, row.httpStatus]), [[1, 429]]);
+});
+
+test("single-provider calls wait out a short shared cooldown before their first attempt", async (t) => {
+  configure(t, { RB_CONFIG_PROVIDER_CONCURRENCY: "1", RB_CONFIG_RPM: "2" });
+  for (const optimized of [true, false]) {
+    const input = request(optimized ? "optimized-wait" : "legacy-wait");
+    const resume = Date.now() + 50;
+    await assert.rejects(schedule(input, async () => {
+      throw Object.assign(new Error(), { status: 429, retryAfterMs: 50 });
+    }), { status: 429 });
+    const inference = new Inference();
+    const chat = createChat({
+      ...primary, baseUrl: input.provider, usage: emptyUsage(), inference, optimized,
+      fetchImpl: async () => { assert.ok(Date.now() >= resume); return reply(); },
+    });
+    assert.equal((await chat(call)).content, "ok");
+    assert.deepEqual(inference.attempts.map((row) => row.attempt), [1]);
+  }
+});
+
 test("a 429 reroutes a waiting call without counting an unsent attempt or losing queue time", async (t) => {
   configure(t, { RB_CONFIG_PROVIDER_CONCURRENCY: "1" });
   let clock = Date.now();

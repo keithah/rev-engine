@@ -11,7 +11,7 @@ interface Request {
   cacheGroup?: string;
   tokens: number;
   signal: AbortSignal;
-  /** The caller has a viable alternative to waiting for this provider. */
+  /** Report cooldowns to the caller so it can wait, fail or try another provider. */
   reroute?: boolean;
 }
 

@@ -53,6 +53,25 @@ export const submitFastReview: ToolDefinition = (() => {
   return { type: "function", function: { ...submitSwarmReview.function, parameters } };
 })();
 
+/** Profiled runs require the same evidence on a fast turn as on a normal one. */
+export const submitCheckedReview: ToolDefinition = (() => {
+  const submit = structuredClone(submitSwarmReview);
+  const properties = submit.function.parameters.properties as Record<string, unknown>;
+  properties.checked = {
+    type: "array", items: { type: "string", maxLength: 300 },
+    description: 'One distinct "path:line observation" per step in order. Example: "src/api.ts:40 fetchUser receives the expected id".',
+  };
+  properties.unresolved = {
+    type: "array", items: { type: "string" },
+    description: "Questions, missing evidence or steps still to investigate. Omit or leave empty only when finished.",
+  };
+  return submit;
+})();
+
+export function coverageInstructions(steps: number): string {
+  return `With every submission provide exactly ${steps} checked entries, one per numbered step across your tasks in order. Start each with a real checkout-relative path and positive line at head, then a space and a distinct, concrete observation of what you checked. You may use diff:LINE with a line number from read_diff for deleted code. Even if a step does not apply, cite the code that shows why. Keep each entry within 300 characters. List missing context, uncertain conclusions and unfinished steps in unresolved so you can investigate them before finishing. Send one submit_review call alone.`;
+}
+
 /** Added to each agent's task when the review must finish in about a minute. */
 export function fastSection(seconds: number): string {
   return `This review must finish within ${seconds} seconds, and you may be stopped at any time. Most of what you need is in this message. Answer first: go through your steps against the code shown here, then make your first reply a call to submit_review with the problems you found. Do not read files before that first submission. Afterwards, while time remains, you may read files to check what the code shown left open and submit again. Report at most ${FAST_FINDINGS} findings in each submission, the ones you are surest of, and keep each detail to two or three sentences.`;

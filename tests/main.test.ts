@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -71,6 +71,21 @@ test("a signed-out claude with no fallback is a setup error", async (t) => {
   const { code, stderr } = await run(env);
   assert.equal(code, 2);
   assert.match(stderr, /claude is not signed in/);
+});
+
+test("a repeat optimized swarm with no checklist exits unsuccessfully without publishing empty findings", async (t) => {
+  const { env, dir } = signedOut(t);
+  mkdirSync(join(dir, "out"));
+  const { url } = await fallbackServer(t);
+  const { code, stderr } = await run({
+    ...env, RB_ATTEMPT: "2", RB_CONFIG_ENGINE: "api", RB_CONFIG_SWARM: "on", RB_CONFIG_PROFILE: "economy",
+    RB_CONFIG_SWARM_TASKS: "promise", RB_CONFIG_MAX_TURNS: "2", RB_MODEL_BASE_URL: url, MODEL_API_KEY: "synthetic",
+  });
+  assert.equal(code, 1, stderr);
+  assert.match(stderr, /incomplete coverage/);
+  assert.ok(!existsSync(env.RB_OUT!));
+  const report = JSON.parse(readFileSync(join(dir, "out", "inference.json"), "utf8"));
+  assert.deepEqual(report.summary.coverage, { completed: 0, planned: 1 });
 });
 
 test("a signed-out claude with a fallback reviews every pass on the fallback model", async (t) => {

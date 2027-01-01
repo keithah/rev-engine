@@ -316,7 +316,7 @@ test("balanced runs require every planned second look before a copy can resume",
 test("tool reads and evidence outside a reviewer's context require fresh investigation", async (t) => {
   const { review } = fixture(t);
   let first = true;
-  await review(async (request) => {
+  const { callers } = await review(async (request) => {
     if (request.caller === "c1/logic" && first) {
       first = false;
       return { role: "assistant", tool_calls: [{ type: "function", id: "read", function: {
@@ -324,12 +324,13 @@ test("tool reads and evidence outside a reviewer's context require fresh investi
       } }] };
     }
     const reply = answer(request);
-    if (request.caller === "c2/logic") {
+    if (request.caller === "c2/logic" && request.messages.length === 2) {
       const submit = reply.tool_calls[0]!.function;
       submit.arguments = submit.arguments.replaceAll(beta, "README.md");
     }
     return reply;
   });
+  assert.deepEqual(callers, ["c1/logic", "c1/logic", "c2/logic", "c2/logic", "global/together"]);
   assert.deepEqual((await review()).callers, all);
 });
 

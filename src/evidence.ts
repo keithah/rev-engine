@@ -77,6 +77,12 @@ export class EvidenceIndex {
     return this.files.get(this.key("head", path))?.lines.get(line)?.size === 1;
   }
 
+  /** Checklists may cite a search excerpt, even when a full read is still needed for reuse. */
+  showsHeadLine(path: string, line: number): boolean {
+    const file = this.files.get(this.key("head", path));
+    return Boolean(file?.lines.has(line) || file?.mentions.has(line));
+  }
+
   /** Include every source in the dependency check, even a single grep hit. */
   paths(): string[] {
     return [...new Set([...this.files.values()].map(({ path }) => path))];

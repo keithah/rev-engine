@@ -1,8 +1,12 @@
 // Completion is per independent job. A valid empty findings array alone says
 // nothing about whether that reviewer finished all of its assigned work.
 import { SubmissionProblem } from "../../../src/agent.ts";
+import type { EvidenceIndex } from "../../../src/evidence.ts";
 import { KINDS, countLines, normalizeCandidates, parseVerdicts, type Candidate, type NormalizeContext } from "../../../src/findings.ts";
 import { ModelError } from "../../../src/llm.ts";
+import { diffInPrompt } from "../../../src/prompts.ts";
+import type { ReadRecord } from "../../../src/tools.ts";
+import type { Chunk, FileDiff, HunkPositions } from "./chunks.ts";
 
 export type Completion = "completed_clean" | "completed_with_findings" | "failed" | SubmissionProblem["completion"];
 
@@ -12,16 +16,40 @@ export function recoverable(error: unknown): boolean {
   return error instanceof SubmissionProblem || (error instanceof ModelError && error.status === 408);
 }
 
-/** Cache just the line counts, shared across copies, tasks and corrections. */
-export function evidenceLines(diff: string, headFile: NormalizeContext["headFile"]) {
-  const counts = new Map<string, Promise<number>>([["diff", Promise.resolve(countLines(diff))]]);
-  return (path: string) => {
-    let count = counts.get(path);
-    if (!count) {
-      count = headFile(path).then((file) => file === null ? 0 : countLines(file));
-      counts.set(path, count);
-    }
-    return count;
+type Visible = (path: string, line: number, reads: ReadRecord[]) => Promise<boolean>;
+
+function readAtHead(reads: ReadRecord[], path: string, line: number) {
+  return reads.some((read) => {
+    if (read.tool === "search") return read.hits?.some((hit) => hit.path === path && hit.line === line);
+    return read.tool === "read_file" && read.path === path && read.lines && read.lines[0] <= line && line <= read.lines[1];
+  });
+}
+
+/** Only the selected hunks and windows are shared. Tool results belong to one attempt. */
+export function evidenceLines(diff: string, headFile: NormalizeContext["headFile"], files: FileDiff[], positions: HunkPositions) {
+  const counts = new Map<string, Promise<number>>();
+  const total = countLines(diff);
+  const inline = diffInPrompt(diff);
+  const byPath = new Map(files.map(({ path, hunks }) => [path, hunks]));
+  function diffLine(path: string, line: number) {
+    const hunk = byPath.get(path)?.find(({ start, end }) => start <= line && line <= end);
+    return hunk && positions.get(hunk)?.head[line - hunk.start];
+  }
+  return ({ piece, evidence }: { piece?: Chunk; evidence?: EvidenceIndex | undefined }): Visible => {
+    const ranges = piece?.units.flatMap(({ hunks }) => hunks.map((hunk) => positions.get(hunk)!));
+    return async (path, line, reads) => {
+      const inDiff = (n: number | undefined) => n !== undefined && n <= total && (
+        (ranges ? ranges.some(({ first, last }) => first <= n && n <= last) : inline)
+        || reads.some(({ tool, lines }) => tool === "read_diff" && lines && lines[0] <= n && n <= lines[1]));
+      if (path === "diff") return inDiff(line);
+      if (!evidence?.showsHeadLine(path, line) && !inDiff(diffLine(path, line)) && !readAtHead(reads, path, line)) return false;
+      let count = counts.get(path);
+      if (!count) {
+        count = headFile(path).then((file) => file === null ? 0 : countLines(file));
+        counts.set(path, count);
+      }
+      return line <= await count;
+    };
   };
 }
 
@@ -42,13 +70,13 @@ function validFinding(value: unknown): boolean {
 /** Retain usable findings even if that round left steps open or its answer was cut off.
  * Only a complete, validated checklist closes the job. Never accept a repaired path
  * or clamped line as proof that a malformed finding was checked. */
-export function reviewProgress(steps: number, context: NormalizeContext, lines: ReturnType<typeof evidenceLines>) {
+export function reviewProgress(steps: number, context: NormalizeContext, visible: Visible) {
   const candidates: Candidate[] = [];
   const seen = new Set<string>();
   let missing = 0;
   const progress = {
     candidates, submitted: 0, checked: [] as unknown[],
-    async checkSubmission(value: Record<string, unknown>, truncated: boolean) {
+    async checkSubmission(value: Record<string, unknown>, truncated: boolean, reads: ReadRecord[] = []) {
       const findings = Array.isArray(value.findings) ? value.findings : [];
       progress.submitted += findings.length;
       progress.checked = Array.isArray(value.checked) ? value.checked : [];
@@ -82,13 +110,13 @@ export function reviewProgress(steps: number, context: NormalizeContext, lines: 
       for (const entry of progress.checked) {
         if (!text(entry) || entry.length > 300) break;
         const match = /^(.+?):([1-9]\d*)\s+(.+)$/.exec(entry.trim());
-        if (!match || Number(match[2]) > await lines(match[1]!)) break;
+        if (!match || !await visible(match[1]!, Number(match[2]), reads)) break;
         const observation = match[3]!.trim().toLowerCase().replace(/\s+/g, " ");
         if (!/\p{L}.* \S/u.test(observation) || /^(?:no issues?|looks good|all ok|not applicable|step \d+)[.!]?$/.test(observation)) break;
         observations.add(observation);
       }
       if (observations.size !== steps || progress.checked.length !== steps) {
-        throw new SubmissionProblem("incomplete", `Findings saved. Investigate unexamined steps. Submit only new findings and exactly ${steps} distinct checked entries in order, each "path:line concrete observation" with a real line at head or diff:LINE.`);
+        throw new SubmissionProblem("incomplete", `Findings saved. Investigate unexamined steps. Submit only new findings and exactly ${steps} distinct checked entries in order, each "path:line concrete observation". Cite only head lines or diff:LINE shown in your context or read with read_file, search or read_diff. Read missing evidence before resubmitting.`);
       }
     },
   };

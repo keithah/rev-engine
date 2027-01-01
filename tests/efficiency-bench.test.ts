@@ -6,9 +6,10 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { compare, prefixes, UPSTREAM } from "../scripts/benchmark-efficiency.ts";
 
+const cwd = join(import.meta.dirname, "..");
+const env = { ...process.env, GIT_NO_LAZY_FETCH: "1", RB_CONFIG_PROFILE: "economy" };
+
 test("unprofiled isolates the shared prompt while preserving clean retries on both engines", (t) => {
-  const cwd = join(import.meta.dirname, "..");
-  const env = { ...process.env, GIT_NO_LAZY_FETCH: "1", RB_CONFIG_PROFILE: "economy" };
   if (spawnSync("git", ["cat-file", "-e", UPSTREAM + "^"], { cwd, env }).status !== 0) {
     return t.skip("The offline comparison needs the pinned upstream history");
   }
@@ -25,6 +26,29 @@ test("unprofiled isolates the shared prompt while preserving clean retries on bo
   }
   assert.equal(candidate.outputBytes, original.outputBytes);
   assert.ok(candidate.reusableShare > 0.7 && candidate.reusableShare > original.reusableShare);
+});
+
+test("replay gives each chunk its own evidence and reads large diffs for global reviewers", (t) => {
+  if (spawnSync("git", ["cat-file", "-e", UPSTREAM], { cwd, env }).status !== 0) {
+    return t.skip("The offline comparison needs the pinned upstream history");
+  }
+  const repo = mkdtempSync(join(tmpdir(), "efficiency-replay-"));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const git = (...args: string[]) => execFileSync("git", ["-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.test", ...args]);
+  git("init", "-q");
+  git("commit", "--allow-empty", "-qm", "base");
+  for (const file of ["left.txt", "right.txt"]) writeFileSync(join(repo, file), ("x".repeat(350) + "\n").repeat(125));
+  git("add", ".");
+  git("commit", "-qm", "two large files");
+  const { candidate, cases } = JSON.parse(execFileSync(process.execPath, [
+    "scripts/benchmark-efficiency.ts", "--repo", repo, "--count", "1", "--scenario", "finding",
+  ], { cwd, env, encoding: "utf8" }));
+  const globals = cases[0].candidate.groups.find((group: { group: string }) => group.group === "global").reviewers;
+  assert.equal(candidate.groups, 3);
+  assert.equal(candidate.scheduled, candidate.completed);
+  assert.equal(candidate.retries, 0);
+  assert.equal(candidate.independentVotes, 3);
+  assert.equal(candidate.calls, candidate.completed + globals + candidate.independentVotes);
 });
 
 test("the common prefix counts UTF-8 bytes per group and charges the first cold reviewer", () => {

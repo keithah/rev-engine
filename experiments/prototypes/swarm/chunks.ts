@@ -35,6 +35,14 @@ export interface Hunk {
   size: number;
 }
 
+/** Raw diff line numbers, with one entry per head line starting at hunk.start. */
+interface Position {
+  first: number;
+  last: number;
+  head: number[];
+}
+export type HunkPositions = Map<Hunk, Position>;
+
 export interface FileDiff {
   path: string;
   hunks: Hunk[];
@@ -52,19 +60,23 @@ export interface Chunk {
   units: Unit[];
 }
 
-/** The files a diff changes at head, each with its hunks. Deleted files are left out, because nothing in them can be cited. */
-export function splitDiff(diff: string): FileDiff[] {
+/** The files a diff changes at head. Keep optional raw line positions separate
+ * from the hunks so earlier edits don't change an unrelated chunk's hash. */
+export function splitDiff(diff: string, positions?: HunkPositions): FileDiff[] {
   const files: FileDiff[] = [];
   let file: FileDiff | null = null;
   let hunk: { start: number; lines: string[]; size: number; headLines: number } | null = null;
   let inHeader = false;
+  let position: Position | undefined;
   const closeHunk = (): void => {
     if (file && hunk) {
-      file.hunks.push({ start: hunk.start, end: hunk.start + Math.max(hunk.headLines, 1) - 1, text: hunk.lines.join("\n"), size: hunk.size });
+      const parsed = { start: hunk.start, end: hunk.start + Math.max(hunk.headLines, 1) - 1, text: hunk.lines.join("\n"), size: hunk.size };
+      file.hunks.push(parsed);
+      if (position) positions?.set(parsed, position);
     }
     hunk = null;
   };
-  for (const line of diff.split("\n")) {
+  for (const [index, line] of diff.split("\n").entries()) {
     if (line.startsWith("diff --git ")) {
       closeHunk();
       file = null;
@@ -82,6 +94,7 @@ export function splitDiff(diff: string): FileDiff[] {
     const header = line.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
     if (header) {
       closeHunk();
+      if (positions) position = { first: index + 1, last: index + 1, head: [] };
       inHeader = false;
       if (file) hunk = { start: Number(header[1]), lines: [line], size: 0, headLines: 0 };
       continue;
@@ -89,13 +102,11 @@ export function splitDiff(diff: string): FileDiff[] {
     if (inHeader || !hunk) continue;
     const current: { lines: string[]; size: number; headLines: number } = hunk;
     current.lines.push(line);
-    if (line.startsWith("+")) {
-      current.size += 1;
+    if (position && line) position.last = index + 1;
+    if (line.startsWith("+") || line.startsWith("-")) current.size += 1;
+    if (line.startsWith("+") || line.startsWith(" ")) {
       current.headLines += 1;
-    } else if (line.startsWith("-")) {
-      current.size += 1;
-    } else if (line.startsWith(" ")) {
-      current.headLines += 1;
+      position?.head.push(index + 1);
     }
   }
   closeHunk();

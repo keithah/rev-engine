@@ -7,7 +7,9 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import type { Chat } from "../src/llm.ts";
-import { splitDiff } from "../experiments/prototypes/swarm/chunks.ts";
+import { diffInPrompt } from "../src/prompts.ts";
+import { chunk, splitDiff, units, type HunkPositions } from "../experiments/prototypes/swarm/chunks.ts";
+import { swarmSettings } from "../experiments/prototypes/swarm/review.ts";
 
 export const UPSTREAM = "d0302b8df450ae90aaa2ade50bb7d1debeaf893c";
 const ROOT = resolve(import.meta.dirname, "..");
@@ -103,6 +105,8 @@ interface Input {
   nwo: string;
   file: string;
   line: number;
+  locations: Map<string, string>;
+  readDiff: number | null;
   finding: boolean;
 }
 
@@ -128,7 +132,7 @@ async function replay(code: Awaited<ReturnType<typeof engine>>, input: Input, pr
   const chat: Chat = async ({ caller, tools, messages }) => {
     calls++;
     inputBytes += Buffer.byteLength(JSON.stringify({ messages, tools }));
-    const name = tools.at(-1)!.function.name;
+    let name = tools.at(-1)!.function.name;
     let submission: object;
     if (name === "submit_verdicts") {
       submission = { verdicts: [{ id: "f1", verdict: "confirmed", reason: "Simulated check of changed line", duplicate_of: null }] };
@@ -137,14 +141,22 @@ async function replay(code: Awaited<ReturnType<typeof engine>>, input: Input, pr
       const task = code.tasks.find((task) => task.name === caller.split("/")[1]);
       if (!task) throw new Error("Unexpected benchmark task");
       if (!prompts.has(caller)) prompts.set(caller, Buffer.from(messages[1]!.content!));
-      const checked = task.steps.map((step, index) => `${file}:${line} reviewed ${step.slice(0, 48)} (${index + 1})`);
-      const report = input.finding && caller === "global/risk" && !messages.some((m) => m.role === "assistant");
-      submission = {
-        findings: report ? [{
-          file, start_line: line, end_line: line, severity: "high", kind: "defect", confidence: 0.9,
-          title: "Simulated missing guard", detail: "This is a synthetic finding for testing verifier routing.",
-        }] : [], checked,
-      };
+      const group = caller.split("/")[0]!;
+      const location = input.locations.get(group);
+      if (!location) throw new Error("Missing benchmark checklist location");
+      if (group === "global" && input.readDiff && !messages.some((m) => m.role === "assistant")) {
+        name = "read_diff";
+        submission = { start_line: input.readDiff, line_count: 10 };
+      } else {
+        const checked = task.steps.map((step, index) => `${location} reviewed ${step.slice(0, 48)} (${index + 1})`);
+        const report = input.finding && caller === "global/risk" && !messages.some((m) => m.tool_calls?.some((call) => call.function.name === name));
+        submission = {
+          findings: report ? [{
+            file, start_line: line, end_line: line, severity: "high", kind: "defect", confidence: 0.9,
+            title: "Simulated missing guard", detail: "This is a synthetic finding for testing verifier routing.",
+          }] : [], checked,
+        };
+      }
     }
     const args = JSON.stringify(submission);
     outputBytes += Buffer.byteLength(args);
@@ -202,13 +214,25 @@ async function benchmark(source: string | undefined, reference: string | undefin
     for (const change of history(repo, ref, prsOnly)) {
       git(repo, "checkout", "--quiet", "--detach", change.head);
       const diff = git(repo, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=3", change.base, change.head, "--");
-      const first = splitDiff(diff).find((file) => file.hunks[0]!.start > 0);
+      const positions: HunkPositions = new Map();
+      const files = splitDiff(diff, positions);
+      const first = files.find((file) => positions.get(file.hunks[0]!)!.head.length);
       if (!first) continue;
+      // Both engines get the same checklist, citing a line visible to that group.
+      const hunk = first.hunks[0]!;
+      const locations = new Map([["global", `${first.path}:${hunk.start}`]]);
+      for (const piece of chunk(units(files), swarmSettings({}).chunks)) {
+        const unit = piece.units[0]!;
+        const start = unit.hunks[0]!;
+        const position = positions.get(start)!;
+        locations.set(piece.id, position.head.length ? `${unit.path}:${start.start}` : `diff:${position.first + 1}`);
+      }
+      const readDiff = diffInPrompt(diff) ? null : positions.get(hunk)!.head[0]!;
       writeFileSync(join(directory, "diff.patch"), diff);
       writeFileSync(join(directory, "pr.json"), JSON.stringify({ title: change.title }));
       const input = {
         repo, directory, change, number: cases.length + 1, nwo: source ? "local/repo" : "laude-institute/rev-engine",
-        file: first.path, line: first.hunks[0]!.start, finding: scenario === "finding",
+        file: first.path, line: hunk.start, finding: scenario === "finding", locations, readDiff,
       };
       const original = await replay(before, input, "legacy");
       const candidate = await replay(after, input, profile);

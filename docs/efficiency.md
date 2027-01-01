@@ -56,6 +56,9 @@ command with and without `--cache-aware`.
   retain the fast swarm's additional looks and slow-call hedges. Economy
   defaults to `--swarm-hedge off`. Each profile checks evidence and
   coverage, keeps independent votes and uses the existing merge rules.
+  A checklist can cite head lines and diff lines shown to that reviewer,
+  including its own file reads, search hits and diff reads. File listings,
+  base-only reads and another reviewer's reads cannot establish head coverage.
   Leave profiles unset for the original completion policy. Shared prompt
   ordering and cancellation of losing hedges also apply without a profile.
 - **Limits.** Match `--rpm` and `--tpm` to the endpoint's quotas if known.
@@ -290,8 +293,26 @@ checked all 30 injected proposals with three voters each. A separate
 container smoke run on PR 0 counted 85 upstream and 17 economy HTTP calls
 against a local fixture returning complete, clean checklists.
 
-The stand-in answers immediately, always supplies evidence and never asks
-for missing context. This favors economy, which can stop at the first
+### Replay with reviewer-specific citations
+
+The current harness cites each chunk's own hunk on both engines. Global
+reviewers call `read_diff` when the full diff is too large for their prompt.
+Compared with the pinned runs above, these reads add calls on two engine
+changes and one Express PR. Different citation lengths affect output bytes
+and the size of later turns. Initial prefix shares, completed jobs, reviewer
+retries and vote counts stayed the same.
+
+| Sample | Profile and scripted result | Calls | Input bytes | Output bytes |
+|---|---|---:|---:|---:|
+| 6 engine PRs | Unprofiled, clean | 410 → 410 | 54,114,531 → 54,209,511 | 231,940 → 231,940 |
+| 6 engine PRs | Economy, clean | 410 → 82 | 54,114,531 → 9,863,841 | 231,940 → 46,388 |
+| 6 engine PRs | Balanced, clean | 410 → 328 | 54,114,531 → 39,997,404 | 231,940 → 185,552 |
+| 6 engine PRs | Maximum-quality, finding | 422 → 346 | 54,717,394 → 40,960,500 | 231,653 → 188,794 |
+| 30 engine changes | Economy, clean | 1,930 → 392 | 190,948,053 → 35,546,425 | 1,098,530 → 219,898 |
+| 30 Express PRs | Economy, finding | 1,899 → 461 | 100,350,964 → 20,757,424 | 1,044,236 → 225,786 |
+
+The stand-in answers immediately and always supplies a complete checklist
+on its first submission. This favors economy, which can stop at the first
 complete answer. Live reviewers can require more turns and encounter
 timeouts, cache evictions, rate limits and failed attempts. These runs
 establish neither the token reduction nor the cache hit rate on a provider.

@@ -39,7 +39,7 @@ import { diffInPrompt, submitVerdicts, submitVerdictsWithPrior, verifierPrompt }
 import { loadPullRequest, loadRules, type DecidedRepeat, type ReviewContext, type ReviewOutcome } from "../../../src/review.ts";
 import { Workspace, readTools } from "../../../src/tools.ts";
 import { mergeRepeats, type MergeResult } from "./merge.ts";
-import { chunk, chunkContext, chunkSymbols, describeChunk, findMentions, numbered, splitDiff, units, type Chunk } from "./chunks.ts";
+import { chunk, chunkContext, chunkSymbols, describeChunk, findMentions, numbered, splitDiff, units, type Chunk, type HunkPositions } from "./chunks.ts";
 import { chunkPrompt, coverageInstructions, globalPrompt, reviewerPrefix, sharedSection, snippetsSection, submitCheckedReview, submitFastReview, submitSwarmReview, SWARM_SYSTEM, SWARM_VERIFIER_SYSTEM } from "./prompts.ts";
 import { checkBallot, evidenceLines, recoverable, reviewProgress, type Completion } from "./completion.ts";
 import { calledNames, findDefinitions, findingEvidence, namesInFinding, richContext } from "./context.ts";
@@ -453,7 +453,9 @@ async function swarm(config: Config, baseChat: Chat, log: (message: string) => v
   // that repeats a decided one unless the code gives a reason to raise it again.
   const decisions = prior?.entries.length ? prior : null;
   const changed = parseDiff(diff);
-  const chunks = chunk(units(splitDiff(diff)), settings.chunks);
+  const positions: HunkPositions | undefined = checked ? new Map() : undefined;
+  const files = splitDiff(diff, positions);
+  const chunks = chunk(units(files), settings.chunks);
   const shared = sharedSection(pr, changed, rules);
   const headFile = (path: string): Promise<string | null> => workspace.headFile(path);
   const incremental = await openIncremental(config, settings, { shared, pr, rules, prior, diff, chunks }, log);
@@ -465,7 +467,7 @@ async function swarm(config: Config, baseChat: Chat, log: (message: string) => v
       : find(config.repoDir, names);
   };
   const mentions = await search("mentions", [...new Set(chunks.flatMap(chunkSymbols))]);
-  const lines = evidenceLines(diff, headFile);
+  const lines = positions && evidenceLines(diff, headFile, files, positions);
   const rich = settings.context === "rich" ? {
     headFile, baseFile: (path: string) => workspace.baseFile(path), mentions,
     definitions: await search("definitions", [...new Set(chunks.flatMap(calledNames))]),
@@ -517,7 +519,8 @@ async function swarm(config: Config, baseChat: Chat, log: (message: string) => v
     trace.agents.push(entry);
     const normalize = { seat: job.caller, repoDir: config.repoDir, changed, headFile, log };
     const steps = job.tasks.reduce((sum, task) => sum + task.steps.length, 0);
-    const progress = checked ? reviewProgress(steps, normalize, lines) : null;
+    const visible = lines?.(job);
+    const progress = visible ? reviewProgress(steps, normalize, visible) : null;
     try {
       if (deadline - Date.now() < (checked ? 1_000 : agentPace.minStartMs)) {
         entry.status = "skipped";
@@ -530,10 +533,10 @@ async function swarm(config: Config, baseChat: Chat, log: (message: string) => v
       const key = incremental && job.piece ? createHash("sha256").update(JSON.stringify([
         model, SWARM_SYSTEM, readTools, submitCheckedReview, prompt,
       ])).digest("hex") : "";
-      if (incremental && job.piece && trace.coverage) {
+      if (incremental && job.piece && trace.coverage && visible) {
         const saved = incremental.resume(job.piece, job.caller, key, job.evidence);
         if (saved) {
-          const restored = reviewProgress(steps, normalize, lines);
+          const restored = reviewProgress(steps, normalize, visible);
           try {
             const findings = saved.findings.map((item) => ({ ...item, start_line: item.startLine, end_line: item.endLine }));
             await restored.checkSubmission({ checked: saved.checked, findings }, false);
@@ -568,7 +571,7 @@ async function swarm(config: Config, baseChat: Chat, log: (message: string) => v
             submit: progress ? submitCheckedReview : fast ? submitFastReview : submitSwarmReview,
             deadline, maxTurns: job.turns(fast), log, caller, ...agentBudget(deadline, agentPace),
             ...(progress ? { checkSubmission: async (value: Record<string, unknown>, truncated: boolean) => {
-              await progress.checkSubmission(value, truncated);
+              await progress.checkSubmission(value, truncated, seatWorkspace.reads);
               accepted++;
             } } : {}),
             // A fast agent is asked to hand in findings from its context first, so being cut off later loses little.

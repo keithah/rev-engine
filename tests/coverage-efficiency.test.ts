@@ -66,6 +66,103 @@ const clean = { checked, findings: [] };
 const report = { checked, findings: [finding] };
 const ballot = { verdicts: [{ id: "f1", verdict: "confirmed", reason: "The pool budget is ten.", duplicate_of: null }] };
 
+function read(name: string, args: object): ChatMessage {
+  return { role: "assistant", tool_calls: [{ type: "function", id: "read", function: { name, arguments: JSON.stringify(args) } }] };
+}
+
+function cite(request: ChatRequest, location: string) {
+  const task = [...CHUNK_TASKS, ...GLOBAL_TASKS].find(({ name }) => request.caller!.split("/")[1]!.split("#")[0] === name)!;
+  return answer(request, { findings: [], checked: task.steps.map((step, i) => `${location} inspected ${step.slice(0, 32)} (${i})`) });
+}
+
+test("an unseen line needs a successful head read or matching search result before repair", async (t) => {
+  const { run, config, trace } = fixture(t);
+  const path = "caller.ts";
+  writeFileSync(join(config.repoDir, path), "const first = 1;\nconst second = 2;\n");
+  const git = (...args: string[]) => execFileSync("git", ["-C", config.repoDir, ...args], { encoding: "utf8" });
+  git("add", path);
+  git("-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-qm", "base");
+  config.base = git("rev-parse", "HEAD").trim();
+  for (const tool of [
+    read("read_file", { path, start_line: 2, line_count: 1 }),
+    read("search", { path, query: "second", ignore_case: false }),
+  ]) {
+    let turn = 0;
+    await run(async (request) => {
+      switch (++turn) {
+        case 1: return read("list_files", { path: "" });
+        case 2: return read("read_base_file", { path, start_line: 2, line_count: 1 });
+        case 3: return read("read_file", { path, start_line: 1, line_count: 1 });
+        case 5:
+          assert.match(request.messages.at(-1)!.content!, /Read missing evidence/);
+          return tool;
+        default: return cite(request, "caller.ts:2");
+      }
+    });
+    assert.equal(turn, 6);
+    assert.equal(trace().agents[0].attempts, 1);
+  }
+});
+
+test("a copy or fresh attempt cannot borrow another conversation's read", async (t) => {
+  const { run, config } = fixture(t, { RB_CONFIG_SWARM_COPIES: "2", RB_CONFIG_SWARM_CONCURRENCY: "1" });
+  writeFileSync(join(config.repoDir, "other.ts"), "export const other = 1;\n");
+  await assert.rejects(run(async (request) => {
+    if (request.messages.length === 2 && !request.caller!.endsWith("#2")) {
+      return read("read_file", { path: "other.ts", start_line: 1, line_count: 1 });
+    }
+    if (request.caller === "global/promise/2") throw new ModelError(408, "timeout");
+    return cite(request, "other.ts:1");
+  }), { coverage: { completed: 1, planned: 2 } });
+});
+
+test("an omitted global diff requires a read of the exact raw line, excluding removed lines from head", async (t) => {
+  const { run, config } = fixture(t);
+  const padding = "// " + "x".repeat(80_000) + "\n";
+  writeFileSync(config.diffPath, readFileSync(config.diffPath, "utf8").replace("+1 @@", "+1,2 @@") + "+" + padding);
+  writeFileSync(join(config.repoDir, "pool.ts"), "export const limit = 100;\n" + padding);
+  let turn = 0;
+  await run(async (request) => {
+    switch (++turn) {
+      case 1: return cite(request, "diff:5");
+      case 2: return read("read_diff", { start_line: 5, line_count: 1 });
+      case 3: return cite(request, "pool.ts:1");
+      case 4: return read("read_diff", { start_line: 6, line_count: 1 });
+      default: return answer(request, { ...clean, checked: [...checked.slice(0, 3), "diff:5 old limit is removed"] });
+    }
+  });
+  assert.equal(turn, 5);
+});
+
+test("two chunks with identical hunks cite their own raw positions, including lines outside source windows", async (t) => {
+  const { run, config } = fixture(t, { RB_CONFIG_SWARM_TASKS: "logic", RB_CONFIG_SWARM_CONTEXT: "basic" });
+  const body = Array.from({ length: 301 }, (_, i) => `row ${i + 1}`);
+  const diff = ["left", "right"].map((path) => {
+    writeFileSync(join(config.repoDir, path), body.join("\n"));
+    return [`diff --git a/${path} b/${path}`, `--- a/${path}`, `+++ b/${path}`, "@@ -1 +1,301 @@", "-old", ...body.map((row) => "+" + row)].join("\n");
+  }).join("\n");
+  writeFileSync(config.diffPath, diff);
+  let calls = 0;
+  await run(async (request) => {
+    calls++;
+    const left = request.caller === "c1/logic";
+    if (request.messages.length === 2) return cite(request, left ? "diff:311" : "left:301");
+    assert.match(request.messages.at(-1)!.content!, /Read missing evidence/);
+    return cite(request, left ? "left:301" : "diff:311");
+  });
+  assert.equal(calls, 4);
+});
+
+test("a chunk can cite caller windows but cannot use an ordinary file line beyond the supplied context", async (t) => {
+  const { run, config } = fixture(t, { RB_CONFIG_SWARM_TASKS: "logic" });
+  const path = "caller.ts";
+  writeFileSync(join(config.repoDir, path), "import { limit } from './pool';\nexport const active = true;\n" + "// padding\n".repeat(100));
+  execFileSync("git", ["-C", config.repoDir, "add", path]);
+  let turns = 0;
+  await run(async (request) => cite(request, ++turns === 1 ? "caller.ts:102" : "caller.ts:2"));
+  assert.equal(turns, 2);
+});
+
 test("checked coverage and hedge controls are opt-in", () => {
   assert.equal(swarmSettings({}).profile, null);
   assert.equal(swarmSettings({}).hedge, true);
@@ -262,11 +359,13 @@ test("uncertain votes complete the ballot without counting as confirmations", as
 
 test("missing or fabricated evidence, malformed findings and truncation cannot pass even on repeat", async (t) => {
   const { config, run, trace } = fixture(t);
+  writeFileSync(join(config.repoDir, "unseen.ts"), "export const invisible = true;\n");
   config.attempt = 2;
   const cases: [unknown, string, boolean?][] = [
     [{ findings: [] }, "incomplete"],
     [{ ...clean, checked: checked.slice(1) }, "incomplete"],
     [{ ...clean, checked: checked.map(() => checked[0]) }, "incomplete"],
+    [{ ...clean, checked: ["unseen.ts:1 an existing file outside the diff", ...checked.slice(1)] }, "incomplete"],
     [{ ...clean, checked: ["pool.ts:2 a fictional check", ...checked.slice(1)] }, "incomplete"],
     [{ ...clean, checked: ["diff:7 impossible diff line", ...checked.slice(1)] }, "incomplete"],
     [{ ...clean, unresolved: ["Still need callers"] }, "incomplete"],

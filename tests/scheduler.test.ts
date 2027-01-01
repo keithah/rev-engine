@@ -7,6 +7,8 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
+import { Inference } from "../src/inference.ts";
+import { createChat, emptyUsage } from "../src/llm.ts";
 import { ProviderCooling, schedule } from "../src/scheduler.ts";
 
 const keys = [
@@ -205,6 +207,136 @@ function shared(t: TestContext): string {
   configure(t, { RB_SCHEDULER_DIR: dir, RB_CONFIG_CACHE_AWARE: "on" });
   return dir;
 }
+
+const call = { model: "example", caller: "seat", tools: [], messages: [], timeoutMs: 2_000 };
+const primary = { apiKey: "primary", baseUrl: "https://private-host.test/v1", effort: null };
+const alternate = { apiKey: "alternate", baseUrl: "https://other.test/v1", model: call.model };
+const reply = () => Response.json({ choices: [{ message: { content: "ok" } }] });
+
+test("a 429 reroutes a waiting call without counting an unsent attempt or losing queue time", async (t) => {
+  configure(t, { RB_CONFIG_PROVIDER_CONCURRENCY: "1" });
+  let clock = Date.now();
+  t.mock.method(Date, "now", () => clock);
+  const inference = new Inference();
+  const sent: string[] = [];
+  const chat = createChat({
+    ...primary, baseUrl: "https://overlap.test/v1", usage: emptyUsage(), inference, fallbacks: [alternate],
+    fetchImpl: async (url) => {
+      sent.push(new URL(String(url)).hostname);
+      if (sent.length > 1) return reply();
+      clock += 100;
+      return new Response(null, { status: 429, headers: { "retry-after": "120" } });
+    },
+  });
+  const results = await Promise.all([chat(call), chat({ ...call, caller: "queued" })]);
+  assert.deepEqual(results.map((result) => result.content), ["ok", "ok"]);
+  assert.deepEqual(sent, ["overlap.test", "other.test", "other.test"]);
+  const attempts = inference.attempts;
+  assert.equal(attempts.length, 3);
+  assert.deepEqual(attempts.filter((row) => row.caller === "seat").map((row) => row.attempt), [1, 2]);
+  const queued = attempts.find((row) => row.caller === "queued")!;
+  assert.equal(queued.attempt, 1);
+  assert.equal(queued.fallback, true);
+  assert.equal(queued.queueMs, 100);
+});
+
+test("a shared cooldown from another process reroutes the first call and updates the local circuit", async (t) => {
+  shared(t);
+  const script = child + `
+    await schedule(input, async () => {
+      throw Object.assign(new Error(), { status: 429, retryAfterMs: 120_000 });
+    }).catch((error) => { if (error.status !== 429) throw error; });
+  `;
+  await promisify(execFile)(process.execPath, ["--input-type=module", "-e", script], { timeout: 10_000 });
+  const inference = new Inference();
+  const sent: string[] = [];
+  const chat = createChat({
+    ...primary, usage: emptyUsage(), inference, fallbacks: [alternate],
+    fetchImpl: async (url) => { sent.push(String(url)); return reply(); },
+  });
+  assert.equal((await chat(call)).content, "ok");
+  await assert.rejects(chat({ ...call, model: "different" }), /cooling down/);
+  assert.deepEqual(sent, [alternate.baseUrl + "/chat/completions"]);
+  assert.deepEqual(inference.attempts.map((row) => [row.attempt, row.fallback]), [[1, true]]);
+});
+
+test("an alternate in cooldown cannot bypass the failed origin's backoff or deadline", async (t) => {
+  configure(t, { RB_CONFIG_PROVIDER_CONCURRENCY: "1" });
+  await assert.rejects(schedule(request("cooling"), async () => {
+    throw Object.assign(new Error(), { status: 429, retryAfterMs: 120_000 });
+  }), { status: 429 });
+  const inference = new Inference();
+  const chat = createChat({
+    ...primary, usage: emptyUsage(), inference, fallbacks: [{ ...alternate, baseUrl: "https://cooling.test/v1" }],
+    fetchImpl: async () => new Response(null, { status: 500 }),
+  });
+  await assert.rejects(chat({ ...call, timeoutMs: 500 }), { status: 500 });
+  assert.deepEqual(inference.attempts.map((row) => row.provider), ["https://private-host.test"]);
+});
+
+test("abort and timeout in the queue never start HTTP attempts, even with failover", async (t) => {
+  configure(t, { RB_CONFIG_SWARM_CONCURRENCY: "1" });
+  const entered = gate(), release = gate();
+  const holding = schedule(request("busy"), async () => { entered.resolve(); await release.promise; });
+  const inference = new Inference();
+  const chat = createChat({
+    ...primary, usage: emptyUsage(), inference, fallbacks: [alternate],
+    fetchImpl: async () => assert.fail("unexpected HTTP attempt"),
+  });
+  try {
+    await entered.promise;
+    const controller = new AbortController();
+    const pending = chat({ ...call, signal: controller.signal, hedged: true });
+    await delay(10);
+    controller.abort(new Error("private reason"));
+    await assert.rejects(pending, { name: "AbortError", message: "model request cancelled" });
+    await assert.rejects(chat({ ...call, timeoutMs: 30 }), { status: 408 });
+  } finally {
+    release.resolve();
+    await holding;
+  }
+  assert.deepEqual(inference.attempts, []);
+});
+
+test("a circuit opening in the queue preserves RPM and only its probe can declare recovery", async (t) => {
+  configure(t, { RB_CONFIG_PROVIDER_CONCURRENCY: "2", RB_CONFIG_RPM: "6" });
+  let clock = Date.now();
+  t.mock.method(Date, "now", () => clock);
+  const stale = gate(), probe = gate(), entered = gate();
+  const inference = new Inference();
+  let sent = 0;
+  const chat = createChat({
+    ...primary, baseUrl: "https://circuit.test/v1", usage: emptyUsage(), inference, optimized: true,
+    fetchImpl: async () => {
+      switch (++sent) {
+        case 1: await stale.promise; break;
+        case 2: case 3: case 4: return new Response(null, { status: 500 });
+        case 5: entered.resolve(); await probe.promise; break;
+      }
+      return reply();
+    },
+  });
+  const old = chat({ ...call, timeoutMs: 60_000 });
+  const short = { ...call, timeoutMs: 200 };
+  await Promise.all([
+    ...Array.from({ length: 3 }, () => assert.rejects(chat(short), { status: 500 })),
+    assert.rejects(chat(short), /cooling down/),
+  ]);
+  clock += 15_000;
+  const recovery = chat(call);
+  await entered.promise;
+  try {
+    stale.resolve();
+    await old;
+    await assert.rejects(chat(short), /cooling down/);
+  } finally {
+    probe.resolve();
+    await recovery;
+  }
+  assert.equal((await chat(call)).content, "ok");
+  assert.equal(sent, 6);
+  assert.equal(inference.attempts.length, 6);
+});
 
 test("simultaneous Node processes create private state and share the global cap", async (t) => {
   const dir = shared(t);

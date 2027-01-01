@@ -2,7 +2,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { endpointOf, mergeBodies } from "./endpoint.ts";
 import { normalizeUsage, phaseOf, reportedTtft, type Inference } from "./inference.ts";
-import { schedule } from "./scheduler.ts";
+import { ProviderCooling, schedule, SkippedAttempt } from "./scheduler.ts";
 import type { ToolDefinition } from "./tools.ts";
 
 export interface ToolCall {
@@ -150,25 +150,33 @@ class Circuits {
     return state.probing ? 250 : Math.max(0, state.until - Date.now());
   }
 
-  admit(provider: string): boolean {
-    const state = this.state.get(provider);
-    if (this.wait(provider)) return false;
-    if (state?.until) state.probing = true;
-    return true;
+  // A scheduler cooldown may come from another process, or from a failure
+  // already counted by finish. Observing it is not another failed probe.
+  cool(provider: string, ms: number): void {
+    const state = this.state.get(provider) ?? { failures: 0, until: 0, probing: false };
+    state.until = Math.max(state.until, Date.now() + ms);
+    this.state.set(provider, state);
   }
 
-  finish(provider: string, failure: unknown): void {
+  admit(provider: string): "request" | "probe" {
+    const state = this.state.get(provider);
+    if (this.wait(provider)) throw new SkippedAttempt();
+    if (!state?.until) return "request";
+    state.probing = true;
+    return "probe";
+  }
+
+  finish(provider: string, failure: unknown, probe: boolean): void {
     const state = this.state.get(provider) ?? { failures: 0, until: 0, probing: false };
+    if (probe) state.probing = false;
     if (retryable(failure)) {
       state.failures++;
       const cooldown = state.failures >= 3 ? 15_000 : failure.status === 429 ? 1_000 : 0;
       const ms = Math.max(cooldown, failure.retryAfterMs ?? 0);
       if (ms) state.until = Math.max(state.until, Date.now() + ms);
-      state.probing = false;
       this.state.set(provider, state);
-    } else if (failure) {
-      state.probing = false; // cancellation is not evidence that a stalled provider recovered
-    } else if (state.until <= Date.now()) {
+    } else if (!failure && (!state.until || (probe && state.until <= Date.now()))) {
+      // An older in-flight request cannot establish recovery for a new circuit.
       this.state.delete(provider);
     }
   }
@@ -363,17 +371,17 @@ export function createChat(options: ClientOptions): Chat {
 
   async function dispatch(
     request: ChatRequest, id: number, attempt: number, target: Destination, body: string, signal: AbortSignal, requestStarted: number,
-  ): Promise<ChatMessage | null> {
+    queued: number, reroute: boolean,
+  ): Promise<ChatMessage> {
     const provider = new URL(target.baseUrl).origin;
     const caller = request.caller ?? "anonymous";
-    const queued = Date.now();
     const secondLook = request.messages.some((message) => message.tool_calls?.some((call) => call.function.name === "submit_review"));
     const tokens = Math.ceil(Buffer.byteLength(body) / 3) + MAX_OUTPUT_TOKENS;
-    return schedule({ provider, model: request.model, caller, tokens, signal, ...(request.cacheGroup ? { cacheGroup: request.cacheGroup } : {}) }, async () => {
-      if (signal.aborted) throw aborted(request.signal);
-      // The circuit may have opened while this attempt waited in the scheduler.
-      if (circuits && !circuits.admit(provider)) return null;
+    return schedule({ provider, model: request.model, caller, tokens, signal, reroute, ...(request.cacheGroup ? { cacheGroup: request.cacheGroup } : {}) }, async () => {
       const started = Date.now();
+      if (signal.aborted || started >= requestStarted + request.timeoutMs) throw new SkippedAttempt();
+      // The circuit may have opened while this attempt waited in the scheduler.
+      const probe = circuits?.admit(provider) === "probe";
       const limit = request.attemptTimeoutMs ?? (optimized ? request.timeoutMs : ATTEMPT_TIMEOUT_MS);
       const timeout = optimized ? limit : Math.min(limit, ATTEMPT_TIMEOUT_MS);
       const attemptSignal = AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, Math.ceil(timeout)))]);
@@ -409,7 +417,7 @@ export function createChat(options: ClientOptions): Chat {
         failure = attemptSignal.aborted ? aborted(request.signal) : error;
         throw failure;
       } finally {
-        circuits?.finish(provider, failure);
+        circuits?.finish(provider, failure, probe);
         options.inference?.record({
           request: id, attempt, caller, phase: secondLook ? "second look" : phaseOf(caller), provider, model: request.model,
           hedged: Boolean(request.hedged), fallback: Boolean(options.fallback || target !== options), queueMs: started - queued,
@@ -428,6 +436,8 @@ export function createChat(options: ClientOptions): Chat {
     const timeout = AbortSignal.timeout(Math.ceil(request.timeoutMs));
     const signal = request.signal ? AbortSignal.any([request.signal, timeout]) : timeout;
     const targets: Destination[] = [options, ...fallbacks.filter((entry) => entry.model === request.model && entry.baseUrl !== options.baseUrl)];
+    const providers = targets.map((target) => new URL(target.baseUrl).origin);
+    const reroute = new Set(providers).size > 1;
     const id = options.inference?.request() ?? 0;
     const wait = async (ms: number): Promise<void> => {
       try { await delay(ms, undefined, { signal }); } catch { throw aborted(request.signal); }
@@ -438,34 +448,46 @@ export function createChat(options: ClientOptions): Chat {
     let last: ModelError | undefined;
     let attempt = 0;
     let next = 0;
+    let queued = Date.now();
+    const tried = new Set<number>();
+    let retryAt = 0;
     for (;;) {
       if (signal.aborted || Date.now() >= deadline) throw aborted(request.signal);
-      const waits = targets.map((target) => circuits?.wait(new URL(target.baseUrl).origin) ?? 0);
-      const index = targets.map((_, i) => (next + i) % targets.length).find((i) => !waits[i]);
+      const waits = providers.map((provider) => circuits?.wait(provider) ?? 0);
+      const ready = targets.map((_, i) => (next + i) % targets.length).filter((i) => !waits[i]);
+      const index = ready.find((i) => !tried.has(i)) ?? ready[0];
       if (index === undefined) {
         const cooldown = Math.min(...waits);
         if (Date.now() + cooldown >= deadline) throw last ?? new ModelError(503, "model providers cooling down", cooldown);
         await wait(cooldown);
         continue;
       }
+      // An untried endpoint may run immediately. If the scheduler turns it
+      // away too, retain the original backoff for endpoints we already tried.
+      const now = Date.now();
+      if (last && tried.has(index) && retryAt > now) {
+        if (retryAt >= deadline) throw last;
+        await wait(retryAt - now);
+        queued += Date.now() - now;
+        retryAt = 0;
+        continue;
+      }
       const target = targets[index]!;
       const body = target === options ? primary : (alternate ??= JSON.stringify(chatBody(request, true)));
       try {
-        const reply = await dispatch(request, id, attempt + 1, target, body, signal, requestStarted);
-        if (reply) return reply;
-        continue; // a queued attempt was skipped before dispatch
+        return await dispatch(request, id, attempt + 1, target, body, signal, requestStarted, queued, reroute);
       } catch (error) {
         if (signal.aborted) throw aborted(request.signal);
+        if (error instanceof ProviderCooling) circuits?.cool(providers[index]!, error.retryAfterMs);
+        if (error instanceof SkippedAttempt) continue;
         if (!retryable(error) || attempt >= RETRY_DELAYS_MS.length) throw error;
         last = error;
+        tried.add(index);
         next = (index + 1) % targets.length;
         const backoff = optimized ? Math.ceil(1000 * 2 ** attempt * (1 + Math.random() / 2)) : RETRY_DELAYS_MS[attempt]!;
         attempt++;
-        // An available alternative need not wait for a different provider's Retry-After.
-        if (attempt < targets.length && !waits[next]) continue;
-        const pause = Math.max(backoff, targets.length === 1 ? error.retryAfterMs ?? 0 : 0);
-        if (Date.now() + pause >= deadline) throw error;
-        await wait(pause);
+        queued = Date.now();
+        retryAt = queued + Math.max(backoff, targets.length === 1 ? error.retryAfterMs ?? 0 : 0);
       }
     }
   };

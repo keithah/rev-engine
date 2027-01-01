@@ -89,7 +89,14 @@ the full conversation, including code, tool results, and reasoning history.
 HTTPS is required outside loopback.
 
 A transient provider failure can send the affected call to an alternate that
-names the exact same model. Completed jobs remain intact. Neither redirect
+names the exact same model. The [scheduler](scheduling.md) can also move an
+unsent call to another authorized origin if it observes a cooldown while the
+call waits. This includes cooldowns shared across processes. In that case the
+first HTTP attempt can have `fallback: true`. The wait carries over in `queueMs`
+and the original deadline still applies. The skipped origin consumes no rate
+reservation or attempt.
+
+Completed jobs remain intact. Neither redirect
 targets nor endpoints for other models are eligible. Standard reasoning effort
 is retained. Endpoint-specific extra fields, including custom routing and
 reasoning options, stay on their original endpoint. Enable alternatives only

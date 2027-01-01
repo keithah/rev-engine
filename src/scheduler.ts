@@ -15,8 +15,10 @@ interface Request {
   reroute?: boolean;
 }
 
-/** No request was sent and no rate reservation was made. */
-export class ProviderCooling extends Error {
+/** Only throw before dispatch. The scheduler refunds any provisional reservation. */
+export class SkippedAttempt extends Error {}
+
+export class ProviderCooling extends SkippedAttempt {
   readonly status = 429;
   readonly retryAfterMs: number;
 
@@ -46,7 +48,7 @@ interface Ticket extends Limits {
 interface State {
   queue: Ticket[];
   active: Ticket[];
-  starts: Array<{ endpoint: string; pid: number; at: number; tokens: number }>;
+  starts: Array<{ id?: string; endpoint: string; pid: number; at: number; tokens: number }>;
   warm: Record<string, number>;
   pressure: Record<string, { until: number; concurrency: number }>;
 }
@@ -187,6 +189,7 @@ function next(state: State, now: number): Ticket | undefined {
 interface Outcome {
   job: Ticket;
   ok: boolean;
+  skipped?: boolean;
   status?: number;
   retryAfterMs?: number;
 }
@@ -194,7 +197,10 @@ interface Outcome {
 function finish(state: State, outcome: Outcome, now: number): void {
   const { job, ok, status, retryAfterMs } = outcome;
   const pressure = state.pressure[job.endpoint];
-  if (ok) {
+  if (outcome.skipped) {
+    // The local circuit may have opened after the request entered the queue.
+    state.starts = state.starts.filter((entry) => entry.id !== job.id);
+  } else if (ok) {
     if (job.group) state.warm[job.group] = now;
     if (pressure && pressure.until <= now) pressure.concurrency++;
   } else if (status === 429 || status === 503 || (retryAfterMs && retryAfterMs > 0)) {
@@ -321,7 +327,7 @@ class Queue {
         admitted.push(waiter);
         state.queue.splice(state.queue.indexOf(job), 1);
         state.active.push(job);
-        state.starts.push({ endpoint: job.endpoint, pid: job.pid, at: now, tokens: job.tokens });
+        state.starts.push({ id: job.id, endpoint: job.endpoint, pid: job.pid, at: now, tokens: job.tokens });
       }
     };
     try {
@@ -367,15 +373,18 @@ export async function schedule<T>(input: Request, run: () => Promise<T>): Promis
     queues.set(dir, queue);
   }
   await queue.enter(job, input.signal, input.reroute);
-  let outcome: Outcome = { job, ok: false };
+  const outcome: Outcome = { job, ok: false, skipped: true };
   try {
     input.signal.throwIfAborted();
+    outcome.skipped = false;
     const value = await run();
     outcome.ok = true;
     return value;
   } catch (error) {
     const failure = error as { status?: number; retryAfterMs?: number } | null;
-    outcome = { job, ok: false, status: failure?.status, retryAfterMs: failure?.retryAfterMs };
+    outcome.skipped ||= error instanceof SkippedAttempt;
+    outcome.status = failure?.status;
+    outcome.retryAfterMs = failure?.retryAfterMs;
     throw error;
   } finally {
     await queue.leave(outcome);
